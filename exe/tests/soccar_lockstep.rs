@@ -5,7 +5,6 @@ use std::{
     time::Duration,
 };
 
-use async_timer::new_timer;
 use rlbot_flat::{
     flat,
     planus::{Builder, ReadAsRoot},
@@ -18,6 +17,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
+use tokio_hrtime::sleep;
 
 struct Backend(Child);
 
@@ -242,11 +242,11 @@ async fn soccar_lockstep_over_tcp() {
                 assert!(status.success());
                 break;
             }
-            new_timer(Duration::from_millis(10)).await;
+            sleep(Duration::from_millis(10)).await;
         }
     };
     tokio::select! {
         () = exchange => {},
-        _ = new_timer(Duration::from_secs(5)) => panic!("Soccar smoke test timed out"),
+        _ = sleep(Duration::from_secs(5)) => panic!("Soccar smoke test timed out"),
     }
 }

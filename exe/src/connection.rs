@@ -3,7 +3,6 @@ use std::{
     time::Duration,
 };
 
-use async_timer::new_timer;
 use rlbot_flat::{
     flat::{CoreMessage, CorePacket, InterfaceMessage, InterfacePacket, InterfacePacketRef},
     planus::{self, ReadAsRoot},
@@ -13,6 +12,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
+use tokio_hrtime::sleep;
 
 enum GenericMessage {
     InterfaceMessage(InterfaceMessage),
@@ -81,6 +81,7 @@ pub struct RLBotConnection {
     pub(crate) stream: TcpStream,
     builder: planus::Builder,
     recv_buf: Box<[u8]>,
+    recv_pos: usize,
 }
 
 impl RLBotConnection {
@@ -99,21 +100,32 @@ impl RLBotConnection {
     }
 
     pub async fn recv_packet(&mut self) -> Result<InterfaceMessage, RLBotError> {
-        let mut buf = [0u8; 2];
+        // Keep partial packets when a simulation tick interrupts this read.
+        loop {
+            let end = if self.recv_pos < 2 {
+                2
+            } else {
+                let len = u16::from_be_bytes([self.recv_buf[0], self.recv_buf[1]]);
+                2 + usize::from(len)
+            };
+            if self.recv_pos == end {
+                self.recv_pos = 0;
+                let packet_ref = InterfacePacketRef::read_as_root(&self.recv_buf[2..end])
+                    .map_err(PacketParseError::InvalidFlatbuffer)?;
+                let packet =
+                    InterfacePacket::try_from(packet_ref).map_err(PacketParseError::from)?;
+                return Ok(packet.message);
+            }
 
-        self.stream.read_exact(&mut buf).await?;
-
-        let data_len = u16::from_be_bytes(buf);
-
-        let buf = &mut self.recv_buf[0..data_len as usize];
-
-        self.stream.read_exact(buf).await?;
-
-        let packet_ref: InterfacePacketRef =
-            InterfacePacketRef::read_as_root(buf).map_err(PacketParseError::InvalidFlatbuffer)?;
-        let packet: InterfacePacket = packet_ref.try_into().unwrap();
-
-        Ok(packet.message)
+            let read = self
+                .stream
+                .read(&mut self.recv_buf[self.recv_pos..end])
+                .await?;
+            if read == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            self.recv_pos += read;
+        }
     }
 
     /// Establish a new connection to core
@@ -124,7 +136,8 @@ impl RLBotConnection {
         Ok(Self {
             stream,
             builder: planus::Builder::with_capacity(1024),
-            recv_buf: vec![0u8; u16::MAX as usize].into_boxed_slice(),
+            recv_buf: vec![0u8; 2 + u16::MAX as usize].into_boxed_slice(),
+            recv_pos: 0,
         })
     }
 }
@@ -151,7 +164,7 @@ pub async fn connect_rlbot(rlbot_port: u16) -> RLBotConnection {
                     );
                 }
 
-                new_timer(Duration::from_millis(250 * 2u64.pow(attempts))).await;
+                sleep(Duration::from_millis(250 * 2u64.pow(attempts))).await;
             }
         }
     }

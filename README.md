@@ -47,6 +47,15 @@ If the debug overlay is hidden, press `F3` to show it.
 The match clock starts when a car touches the ball after kickoff. It counts up
 in overtime and in unlimited matches.
 
+Use **Slower** and **Faster** to step through `0.25x`, `0.5x`, `1x`, `2x`,
+`4x`, and uncapped speed. Use **Real-time (1x)** or **Max (uncapped)** to go
+directly to either speed. At uncapped speed, the simulator waits for input
+from all bots before each tick. `--lockstep` starts uncapped and waits for
+input from all bots at every speed.
+Use **Pause / Resume** to stop or resume the simulation. The match clock and
+kickoff countdown stop while the match is paused.
+If the buttons are hidden, enable **Action buttons** in the viewer settings.
+
 The viewer needs a desktop display and OpenGL 3.3 support. The launcher uses
 the path in `ROCKETSIM_VIEWER` when the variable is set. Otherwise it looks
 for `rocketsim-viewer` beside the backend executable and then on `PATH`.

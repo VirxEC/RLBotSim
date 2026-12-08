@@ -1,6 +1,5 @@
 use std::{ops::ControlFlow, time::Duration};
 
-use async_timer::Interval;
 use rlbot_flat::flat;
 use rlbot_rocketsim::{body::car_body_config_for_product_id, to_rlbot::ArenaExt as _};
 use rocketsim::{
@@ -8,6 +7,7 @@ use rocketsim::{
 };
 use rocketsim_vis::{ArenaVisExt as _, proto::MAX_CAR_NAME_BYTES};
 use tokio::select;
+use tokio_hrtime::{MissedTickBehavior, interval, sleep};
 
 use crate::{
     CliArgs,
@@ -19,6 +19,7 @@ use crate::{
     hud::{HudState, MatchHud},
     lockstep_speed::LockstepSpeedTracker,
     match_clock::{MatchClock, TICKS_PER_SECOND},
+    playback::Playback,
 };
 
 pub struct GameState {
@@ -31,6 +32,7 @@ pub struct GameState {
     countdown_start: Option<u32>,
     clock: MatchClock,
     hud: Option<MatchHud>,
+    playback: Playback,
     /// One bit for each player who sent input since the last tick.
     num_inputs: u64,
     state: flat::GamePacket,
@@ -55,6 +57,7 @@ impl GameState {
             num_inputs: 0,
             clock: MatchClock::default(),
             hud: None,
+            playback: Playback::new(args.lockstep),
             state: flat::GamePacket {
                 teams: vec![
                     flat::TeamInfo {
@@ -88,10 +91,7 @@ impl GameState {
             self.state.match_info.match_phase,
             flat::MatchPhase::Paused | flat::MatchPhase::Ended | flat::MatchPhase::Inactive
         ) {
-            self.connection
-                .send_packet(self.state.clone())
-                .await
-                .expect("Failed to send game state");
+            self.send_game_state().await;
 
             return;
         }
@@ -119,6 +119,10 @@ impl GameState {
             .expect("Failed to convert simulated players");
         self.update_countdown();
         self.update_hud();
+        self.send_game_state().await;
+    }
+
+    async fn send_game_state(&mut self) {
         self.connection
             .send_packet(self.state.clone())
             .await
@@ -159,12 +163,49 @@ impl GameState {
             countdown: self
                 .countdown_ticks_left()
                 .map(|ticks| ticks.div_ceil(u32::from(TICKS_PER_SECOND))),
+            playback: self.playback,
         };
         if let Some(hud) = &mut self.hud
             && let Err(error) = hud.update(state)
         {
             eprintln!("Cannot update the match HUD: {error}");
             self.hud = None;
+        }
+    }
+
+    fn configure_viewer(&mut self) {
+        let Some(arena) = &self.arena else {
+            return;
+        };
+        let Some(renderer) = arena.debug_renderer() else {
+            return;
+        };
+        if let Err(error) = arena.set_vis_car_names(viewer_car_names(&self.state.players)) {
+            eprintln!("Cannot set the viewer car name tags: {error}");
+        }
+        if let Err(error) = arena.set_vis_custom_actions(Playback::actions()) {
+            eprintln!("Cannot set the viewer action buttons: {error}");
+        }
+        self.hud = Some(MatchHud::new(renderer));
+        self.update_hud();
+    }
+
+    async fn poll_viewer_actions(&mut self) {
+        let Some(arena) = &mut self.arena else {
+            return;
+        };
+        let before = self.playback;
+        for action in arena.take_vis_custom_actions() {
+            self.playback
+                .apply(&action, &mut self.state.match_info.match_phase);
+        }
+        if self.playback != before {
+            self.state.match_info.game_speed = self.playback.speed().unwrap_or(1.0);
+            self.lockstep_speed.reset();
+            self.update_hud();
+            if before.is_paused() != self.playback.is_paused() {
+                self.send_game_state().await;
+            }
         }
     }
 
@@ -192,6 +233,7 @@ impl GameState {
                 self.num_inputs = 0;
                 self.countdown_start = None;
                 self.clock = MatchClock::new(match_length);
+                self.playback = Playback::new(self.lockstep);
 
                 self.state.match_info.seconds_elapsed = 0.0;
                 self.state.match_info.frame_num = 0;
@@ -227,22 +269,13 @@ impl GameState {
                     .to_rlbot_players(&match_config)
                     .expect("Failed to convert the initial players");
 
-                if let Some(renderer) = arena.debug_renderer() {
-                    if let Err(error) =
-                        arena.set_vis_car_names(viewer_car_names(&self.state.players))
-                    {
-                        eprintln!("Cannot set the viewer car name tags: {error}");
-                    }
-                    self.hud = Some(MatchHud::new(renderer));
-                    self.update_hud();
-                }
-
+                let field_info = soccar_field_info(&arena);
+                self.arena = Some(arena);
+                self.configure_viewer();
                 self.connection
-                    .send_packet(soccar_field_info(&arena))
+                    .send_packet(field_info)
                     .await
                     .expect("Failed to send field info");
-
-                self.arena = Some(arena);
                 self.match_config = Some(match_config);
             }
             flat::InterfaceMessage::PlayerInput(input) => {
@@ -256,13 +289,7 @@ impl GameState {
                 }
                 arena.set_car_controls(index, car_controls(input.controller_state));
 
-                if self.lockstep {
-                    self.num_inputs |= 1 << input.player_index;
-
-                    if self.num_inputs.count_ones() == arena.num_cars() as u32 {
-                        self.step().await;
-                    }
-                }
+                self.num_inputs |= 1 << input.player_index;
             }
             flat::InterfaceMessage::DisconnectSignal(_) => return ControlFlow::Break(()),
             flat::InterfaceMessage::StartCommand(_) => {
@@ -271,7 +298,7 @@ impl GameState {
                     return ControlFlow::Continue(());
                 };
 
-                // Start the game
+                self.playback.clear_pause();
                 self.state.match_info.match_phase = if match_config.instant_start {
                     flat::MatchPhase::Kickoff
                 } else {
@@ -280,7 +307,7 @@ impl GameState {
                 self.update_countdown();
                 self.update_hud();
 
-                if self.lockstep {
+                if self.waits_for_inputs() {
                     self.lockstep_speed.reset();
 
                     // Send out the initial game state
@@ -295,6 +322,7 @@ impl GameState {
                 self.hud = None;
                 self.arena = None;
                 self.car_observers.clear();
+                self.playback.clear_pause();
                 self.state.match_info.match_phase = flat::MatchPhase::Ended;
             }
             _ => {}
@@ -303,36 +331,78 @@ impl GameState {
         ControlFlow::Continue(())
     }
 
-    async fn run_realtime(&mut self) {
-        let mut tick_interval = Interval::platform_new(Duration::from_secs_f64(Self::DT));
+    fn tick_period(&self) -> Option<Duration> {
+        self.playback
+            .speed()
+            .map(|speed| Duration::from_secs_f64(Self::DT / f64::from(speed)))
+    }
+
+    fn is_playing(&self) -> bool {
+        matches!(
+            self.state.match_info.match_phase,
+            flat::MatchPhase::Countdown | flat::MatchPhase::Kickoff | flat::MatchPhase::Active
+        )
+    }
+
+    fn waits_for_inputs(&self) -> bool {
+        // Without a timer cap, wait for bot feedback before publishing another frame.
+        self.lockstep || self.playback.speed().is_none()
+    }
+
+    fn can_step(&self) -> bool {
+        if self.arena.is_none() || self.playback.is_paused() {
+            return false;
+        }
+        if !self.waits_for_inputs() {
+            return true;
+        }
+        self.num_inputs != 0
+            && self.num_inputs.count_ones() as usize == self.state.players.len()
+            && self.is_playing()
+    }
+
+    pub async fn run(&mut self) {
+        let mut tick_timer = sleep(Duration::from_secs_f64(Self::DT));
+        let mut viewer_poll = interval(Duration::from_millis(16));
+        viewer_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
+            let period = self.tick_period();
+            let was_paused = self.playback.is_paused();
             select! {
                 biased;
-                () = tick_interval.wait() => self.step().await,
-                Ok(msg) = self.connection.recv_packet() => {
+                _ = viewer_poll.tick(), if self.arena.as_ref().is_some_and(Arena::is_vis_enabled) => {
+                    self.poll_viewer_actions().await;
+                }
+                () = async {
+                    if period.is_some() {
+                        (&mut tick_timer).await;
+                    }
+                }, if self.can_step() => {
+                    if let Some(period) = period {
+                        tick_timer = sleep(period);
+                    }
+                    self.step().await;
+                }
+                result = self.connection.recv_packet() => {
+                    let msg = match result {
+                        Ok(msg) => msg,
+                        Err(error) => {
+                            eprintln!("Cannot read from RLBot Core: {error:?}");
+                            break;
+                        }
+                    };
                     if self.handle_interface_msg(msg).await == ControlFlow::Break(()) {
                         break;
                     }
                 }
-                else => break,
-            }
-        }
-    }
 
-    async fn run_lockstep(&mut self) {
-        while let Ok(msg) = self.connection.recv_packet().await {
-            if self.handle_interface_msg(msg).await == ControlFlow::Break(()) {
-                break;
             }
-        }
-    }
-
-    pub async fn run(&mut self) {
-        if self.lockstep {
-            self.run_lockstep().await;
-        } else {
-            self.run_realtime().await;
+            if let Some(next_period) = self.tick_period()
+                && (period != Some(next_period) || (was_paused && !self.playback.is_paused()))
+            {
+                tick_timer = sleep(next_period);
+            }
         }
     }
 }
@@ -399,4 +469,55 @@ fn create_arena(config: &mut flat::MatchConfiguration, headless: bool) -> Result
         arena.add_car(team, body);
     }
     Ok(arena)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv6Addr;
+
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn max_speed_waits_for_each_bot_in_realtime_mode() {
+        let core = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let mut game = GameState::new(CliArgs {
+            headless: true,
+            lockstep: false,
+            rlbot_port: core.local_addr().unwrap().port(),
+            meshes: "collision_meshes".into(),
+            debug_mesh_init: false,
+        })
+        .await;
+        let mut arena = Arena::new(GameMode::TheVoid);
+        for team in Team::ALL {
+            arena.add_car(team, CarBodyConfig::OCTANE);
+        }
+        game.arena = Some(arena);
+        game.state.players.resize_with(2, flat::PlayerInfo::default);
+        game.state.match_info.match_phase = flat::MatchPhase::Active;
+
+        assert!(game.can_step());
+        game.playback
+            .apply("rlbotsim.max_speed", &mut game.state.match_info.match_phase);
+        assert!(!game.can_step());
+        for (player_index, ready) in [(0, false), (0, false), (1, true)] {
+            let _ = game
+                .handle_interface_msg(
+                    flat::PlayerInput {
+                        player_index,
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            assert_eq!(game.can_step(), ready);
+        }
+        game.num_inputs = 0;
+        assert!(!game.can_step());
+        game.playback
+            .apply("rlbotsim.real_time", &mut game.state.match_info.match_phase);
+        assert!(game.can_step());
+    }
 }

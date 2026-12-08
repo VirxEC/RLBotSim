@@ -1,5 +1,7 @@
 use rocketsim_vis::debug::{Color, DebugRenderer, DebugResult, GroupHandle, TextAlign};
 
+use crate::playback::Playback;
+
 const GROUP_NAME: &str = "rlbotsim/match-hud";
 const BACKGROUND: Color = Color::BLACK.with_alpha(0.75);
 
@@ -10,6 +12,7 @@ pub struct HudState {
     pub seconds: u32,
     pub overtime: bool,
     pub countdown: Option<u32>,
+    pub playback: Playback,
 }
 
 pub struct MatchHud {
@@ -36,6 +39,7 @@ impl MatchHud {
             seconds,
             overtime,
             countdown,
+            playback,
         } = state;
         let minutes = seconds / 60;
         let seconds = seconds % 60;
@@ -53,6 +57,9 @@ impl MatchHud {
             draw.text_2d([0.64, 0.07], format!("{orange} Orange"))
                 .size(24.0)
                 .color(Color::ORANGE)
+                .background(Some(BACKGROUND));
+            draw.text_2d([0.5, 0.14], playback.label())
+                .align(TextAlign::Center)
                 .background(Some(BACKGROUND));
             if let Some(countdown) = countdown {
                 draw.text_2d([0.5, 0.38], countdown.to_string())
