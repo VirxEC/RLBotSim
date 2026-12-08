@@ -6,7 +6,7 @@ use rlbot_rocketsim::{body::car_body_config_for_product_id, to_rlbot::ArenaExt a
 use rocketsim::{
     Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team, consts::GRAVITY_Z,
 };
-use rocketsim_vis::ArenaVisExt as _;
+use rocketsim_vis::{ArenaVisExt as _, proto::MAX_CAR_NAME_BYTES};
 use tokio::select;
 
 use crate::{
@@ -218,8 +218,6 @@ impl GameState {
                 {
                     eprintln!("Cannot attach the RocketSim viewer: {error}");
                 }
-                self.hud = arena.debug_renderer().map(MatchHud::new);
-                self.update_hud();
 
                 self.state.boost_pads = (0..arena.num_boost_pads())
                     .map(|index| boost_pad_state(&arena, index))
@@ -228,6 +226,16 @@ impl GameState {
                 self.state.players = arena
                     .to_rlbot_players(&match_config)
                     .expect("Failed to convert the initial players");
+
+                if let Some(renderer) = arena.debug_renderer() {
+                    if let Err(error) =
+                        arena.set_vis_car_names(viewer_car_names(&self.state.players))
+                    {
+                        eprintln!("Cannot set the viewer car name tags: {error}");
+                    }
+                    self.hud = Some(MatchHud::new(renderer));
+                    self.update_hud();
+                }
 
                 self.connection
                     .send_packet(soccar_field_info(&arena))
@@ -327,6 +335,19 @@ impl GameState {
             self.run_realtime().await;
         }
     }
+}
+
+fn viewer_car_names(players: &[flat::PlayerInfo]) -> Vec<(usize, String)> {
+    players
+        .iter()
+        .enumerate()
+        .filter_map(|(index, player)| {
+            let name = player.name.replace(char::is_control, " ");
+            let name = name.trim();
+            let name = name[..name.floor_char_boundary(MAX_CAR_NAME_BYTES)].trim_end();
+            (!name.is_empty()).then(|| (index, name.to_owned()))
+        })
+        .collect()
 }
 
 fn create_arena(config: &mut flat::MatchConfiguration, headless: bool) -> Result<Arena, String> {

@@ -39,6 +39,9 @@ to `rocketsim-viewer` at `127.0.0.1:39201`. If the viewer is missing or does
 not start, the backend continues without rendering. The match does not stop.
 `--headless` skips the viewer attach.
 
+The viewer shows each bot's name above its car. Use **Car name tags** in the
+viewer settings to turn the tags on or off.
+
 The viewer shows both team scores, the match clock, and the kickoff countdown.
 If the debug overlay is hidden, press `F3` to show it.
 The match clock starts when a car touches the ball after kickoff. It counts up
