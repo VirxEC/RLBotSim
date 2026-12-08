@@ -2,23 +2,24 @@ use rlbot_flat::flat::MatchPhase;
 use rocketsim_vis::proto::CustomActionDef;
 
 const SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
-const NORMAL_SPEED: usize = 2;
+const MIN_SCRIPT_SPEED: f32 = 0.05;
+const MAX_SCRIPT_SPEED: f32 = 4.0;
 const SLOWER: &str = "rlbotsim.slower";
 const FASTER: &str = "rlbotsim.faster";
 const REAL_TIME: &str = "rlbotsim.real_time";
 const MAX_SPEED: &str = "rlbotsim.max_speed";
 const TOGGLE_PAUSE: &str = "rlbotsim.toggle_pause";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Playback {
-    speed_index: usize,
+    speed: Option<f32>,
     resume_phase: Option<MatchPhase>,
 }
 
 impl Playback {
     pub fn new(lockstep: bool) -> Self {
         Self {
-            speed_index: if lockstep { SPEEDS.len() } else { NORMAL_SPEED },
+            speed: (!lockstep).then_some(1.0),
             resume_phase: None,
         }
     }
@@ -37,7 +38,13 @@ impl Playback {
     }
 
     pub fn speed(self) -> Option<f32> {
-        SPEEDS.get(self.speed_index).copied()
+        self.speed
+    }
+
+    pub fn set_game_speed(&mut self, speed: f32) {
+        if speed.is_finite() && speed > 0.0 {
+            self.speed = Some(speed.clamp(MIN_SCRIPT_SPEED, MAX_SCRIPT_SPEED));
+        }
     }
 
     pub fn is_paused(self) -> bool {
@@ -50,10 +57,18 @@ impl Playback {
 
     pub fn apply(&mut self, action: &str, phase: &mut MatchPhase) {
         match action {
-            SLOWER => self.speed_index = self.speed_index.saturating_sub(1),
-            FASTER => self.speed_index = (self.speed_index + 1).min(SPEEDS.len()),
-            REAL_TIME => self.speed_index = NORMAL_SPEED,
-            MAX_SPEED => self.speed_index = SPEEDS.len(),
+            SLOWER => {
+                let speed = self.speed.unwrap_or(f32::INFINITY);
+                if let Some(slower) = SPEEDS.into_iter().rev().find(|&preset| preset < speed) {
+                    self.speed = Some(slower);
+                }
+            }
+            FASTER => {
+                let speed = self.speed.unwrap_or(f32::INFINITY);
+                self.speed = SPEEDS.into_iter().find(|&preset| preset > speed);
+            }
+            REAL_TIME => self.speed = Some(1.0),
+            MAX_SPEED => self.speed = None,
             TOGGLE_PAUSE => {
                 if let Some(previous) = self.resume_phase.take() {
                     *phase = previous;

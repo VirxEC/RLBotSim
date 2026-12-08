@@ -4,7 +4,7 @@ use rlbot_rocketsim::{
     to_rlbot::{ToRlbotError, car_to_player_info, car_to_player_info_with_observation},
 };
 use rocketsim::{
-    Arena, ArenaEvent, CarControls, CarState, MutatorConfig, PhysState, Team, Vec3A,
+    Arena, ArenaEvent, CarControls, CarState, Mat3A, MutatorConfig, PhysState, Team, Vec3A,
     consts::{TICK_TIME, ball, goal, quantize::POS_SCALE},
     rlbot::v5::CarObserver,
 };
@@ -24,16 +24,24 @@ pub fn car_controls(input: flat::ControllerState) -> CarControls {
     }
 }
 
-fn ball_physics(state: PhysState) -> flat::Physics {
+pub fn rotation_from_rlbot(rotation: flat::Rotator) -> Mat3A {
+    Mat3A::from_euler(EulerRot::ZYX, rotation.yaw, -rotation.pitch, -rotation.roll)
+}
+
+pub fn rotation_to_rlbot(rotation: Mat3A) -> flat::Rotator {
     // RLBot negates pitch and roll relative to glam's ZYX convention.
-    let (yaw, pitch, roll) = state.rot_mat.to_euler(EulerRot::ZYX);
+    let (yaw, pitch, roll) = rotation.to_euler(EulerRot::ZYX);
+    flat::Rotator {
+        pitch: -pitch,
+        yaw,
+        roll: -roll,
+    }
+}
+
+fn ball_physics(state: PhysState) -> flat::Physics {
     flat::Physics {
         location: state.pos.into(),
-        rotation: flat::Rotator {
-            pitch: -pitch,
-            yaw,
-            roll: -roll,
-        },
+        rotation: rotation_to_rlbot(state.rot_mat),
         velocity: state.vel.into(),
         angular_velocity: state.ang_vel.into(),
     }
@@ -50,11 +58,48 @@ pub fn ball_info(arena: &Arena) -> flat::BallInfo {
     }
 }
 
+fn boost_pad_state_from(
+    state: &rocketsim::BoostPadState,
+    is_big: bool,
+    mutators: &MutatorConfig,
+) -> flat::BoostPadState {
+    let max_cooldown = if is_big {
+        mutators.boost_pad_cooldown_big
+    } else {
+        mutators.boost_pad_cooldown_small
+    };
+    let is_active = state.is_active();
+    flat::BoostPadState {
+        is_active,
+        // RLBot reports seconds since pickup, but RocketSim reports cooldown remaining.
+        // Active pads must report 0, not the full cooldown.
+        timer: if is_active {
+            0.0
+        } else {
+            (max_cooldown - state.cooldown).max(0.0)
+        },
+    }
+}
+
 pub fn boost_pad_state(arena: &Arena, index: usize) -> flat::BoostPadState {
     let state = arena.get_boost_pad_state(index);
-    flat::BoostPadState {
-        is_active: state.is_active(),
-        timer: state.cooldown,
+    let is_big = arena.get_boost_pad_config(index).is_big;
+    boost_pad_state_from(&state, is_big, arena.mutator_config())
+}
+
+fn goal_info(team: Team) -> flat::GoalInfo {
+    flat::GoalInfo {
+        team_num: team as i32,
+        location: goal::get_goal_face_center(team).into(),
+        direction: if team == Team::Blue {
+            Vec3A::Y
+        } else {
+            Vec3A::NEG_Y
+        }
+        .into(),
+        // RLBot goal width and height are full dimensions, not half extents.
+        width: 2.0 * goal::SOCCAR_GOAL_HALF_WIDTH,
+        height: goal::SOCCAR_GOAL_HEIGHT,
     }
 }
 
@@ -69,21 +114,7 @@ pub fn soccar_field_info(arena: &Arena) -> flat::FieldInfo {
                 }
             })
             .collect(),
-        goals: Team::ALL
-            .into_iter()
-            .map(|team| flat::GoalInfo {
-                team_num: team as i32,
-                location: goal::get_goal_face_center(team).into(),
-                direction: if team == Team::Blue {
-                    Vec3A::Y
-                } else {
-                    Vec3A::NEG_Y
-                }
-                .into(),
-                width: goal::SOCCAR_GOAL_HALF_WIDTH,
-                height: goal::SOCCAR_GOAL_HEIGHT / 2.0,
-            })
-            .collect(),
+        goals: Team::ALL.into_iter().map(goal_info).collect(),
         tiles: Vec::new(),
     }
 }
@@ -92,16 +123,25 @@ pub fn soccar_field_info(arena: &Arena) -> flat::FieldInfo {
 pub struct PlayerObserver {
     car: CarObserver,
     double_jump_age: Option<u8>,
+    use_physics_boost: bool,
 }
 
 impl PlayerObserver {
     fn update(&mut self, state: &CarState, mutators: &MutatorConfig) {
         self.car.update(state, mutators);
+        if state.is_demoed {
+            self.use_physics_boost = false;
+        }
         self.double_jump_age = if state.has_double_jumped && !state.is_demoed {
             Some(self.double_jump_age.map_or(0, |age| age.saturating_add(1)))
         } else {
             None
         };
+    }
+
+    pub fn boost_was_set(&mut self) {
+        // CarObserver cannot seed its boost history with a scripted amount.
+        self.use_physics_boost = true;
     }
 
     fn conversion_history(&self) -> CarConversionHistory {
@@ -142,6 +182,9 @@ fn refresh_player(
         }
         result => result?,
     };
+    if observer.use_physics_boost && !state.is_demoed {
+        next.boost = state.boost;
+    }
     next.score_info = player.score_info;
     next.latest_touch = player.latest_touch.take();
     next.accolades = std::mem::take(&mut player.accolades);
@@ -156,6 +199,13 @@ pub trait GamePacketExt {
         match_config: &flat::MatchConfiguration,
         clock: &mut MatchClock,
         observers: &mut [PlayerObserver],
+    ) -> Result<(), ToRlbotError>;
+
+    fn refresh(
+        &mut self,
+        arena: &Arena,
+        match_config: &flat::MatchConfiguration,
+        observers: &[PlayerObserver],
     ) -> Result<(), ToRlbotError>;
 }
 
@@ -232,7 +282,16 @@ impl GamePacketExt for flat::GamePacket {
             };
         }
         self.match_info.game_time_remaining = clock.seconds();
+        self.refresh(arena, match_config, observers)
+    }
 
+    fn refresh(
+        &mut self,
+        arena: &Arena,
+        match_config: &flat::MatchConfiguration,
+        observers: &[PlayerObserver],
+    ) -> Result<(), ToRlbotError> {
+        self.match_info.world_gravity_z = arena.mutator_config().gravity.z;
         self.balls[0].physics = ball_physics(arena.get_ball_state().phys);
 
         for (index, pad) in self.boost_pads.iter_mut().enumerate() {

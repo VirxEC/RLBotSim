@@ -79,22 +79,66 @@ async fn play_match(listener: TcpListener) {
     };
     assert_eq!(field.goals.len(), 2);
     assert!(field.tiles.is_empty());
+    assert_eq!(
+        field.goals[0].width,
+        2.0 * rocketsim::consts::goal::SOCCAR_GOAL_HALF_WIDTH
+    );
+    assert_eq!(
+        field.goals[0].height,
+        rocketsim::consts::goal::SOCCAR_GOAL_HEIGHT
+    );
 
+    send(&mut stream, car_loadout(0, 30)).await;
     send(&mut stream, flat::StartCommand::default()).await;
     let flat::CoreMessage::GamePacket(initial) = recv(&mut stream).await else {
         panic!("Expected the initial game packet");
     };
     assert_eq!(initial.boost_pads.len(), field.boost_pads.len());
+    assert!(
+        initial
+            .boost_pads
+            .iter()
+            .all(|pad| pad.is_active && pad.timer == 0.0)
+    );
     assert_eq!(initial.players[0].player_id, 108);
     assert_eq!(initial.players[1].player_id, 201);
     assert_eq!(
         initial.players[0].hitbox.length,
-        CarBodyConfig::DOMINUS.hitbox_size().x
+        CarBodyConfig::MERC.hitbox_size().x
     );
     assert_eq!(
         initial.players[1].hitbox.length,
         CarBodyConfig::OCTANE.hitbox_size().x
     );
+
+    send(&mut stream, car_loadout(0, 29)).await;
+    send(
+        &mut stream,
+        flat::DesiredGameState {
+            ball_states: vec![flat::DesiredBallState {
+                physics: Box::new(flat::DesiredPhysics {
+                    location: Some(Box::new(flat::Vector3Partial {
+                        x: Some(500.0.into()),
+                        ..Default::default()
+                    })),
+                    rotation: Some(Box::new(flat::RotatorPartial {
+                        yaw: Some(0.5.into()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+            }],
+            car_states: vec![flat::DesiredCarState {
+                boost_amount: Some(56.25.into()),
+                ..Default::default()
+            }],
+            match_info: Some(Box::new(flat::DesiredMatchInfo {
+                world_gravity_z: Some((-400.0).into()),
+                game_speed: Some(1.5.into()),
+            })),
+        },
+    )
+    .await;
 
     for (player_index, throttle) in [(1, 0.25), (1, 0.5), (0, 1.0)] {
         send(
@@ -115,6 +159,22 @@ async fn play_match(listener: TcpListener) {
     assert_eq!(next.match_info.frame_num, initial.match_info.frame_num + 1);
     assert_eq!(next.players[0].last_input.throttle, 1.0);
     assert_eq!(next.players[1].last_input.throttle, 0.5);
+    assert_eq!(next.players[0].player_id, 108);
+    assert_eq!(next.players[1].player_id, 201);
+    assert_eq!(
+        next.players[0].hitbox.length,
+        CarBodyConfig::DOMINUS.hitbox_size().x
+    );
+    assert_eq!(
+        next.players[1].hitbox.length,
+        CarBodyConfig::OCTANE.hitbox_size().x
+    );
+    assert_eq!(next.players[0].boost, 56.25);
+    assert_eq!(next.match_info.world_gravity_z, -400.0);
+    assert_eq!(next.match_info.game_speed, 1.5);
+    let ball = &next.balls[0].physics;
+    assert!((ball.location.x - 500.0).abs() < 0.02);
+    assert!((ball.rotation.yaw - 0.5).abs() < 0.001);
     assert_eq!(initial.match_info.match_phase, flat::MatchPhase::Kickoff);
     assert_eq!(next.match_info.game_time_remaining, 300.0);
 
@@ -128,6 +188,16 @@ async fn play_match(listener: TcpListener) {
         },
     )
     .await;
+}
+
+fn car_loadout(index: u32, car_id: u32) -> flat::SetLoadout {
+    flat::SetLoadout {
+        index,
+        loadout: Box::new(flat::PlayerLoadout {
+            car_id,
+            ..Default::default()
+        }),
+    }
 }
 
 async fn check_countdown(stream: &mut TcpStream) {

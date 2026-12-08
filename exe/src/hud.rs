@@ -5,7 +5,7 @@ use crate::playback::Playback;
 const GROUP_NAME: &str = "rlbotsim/match-hud";
 const BACKGROUND: Color = Color::BLACK.with_alpha(0.75);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct HudState {
     pub blue: u32,
     pub orange: u32,

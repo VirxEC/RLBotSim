@@ -16,9 +16,12 @@ mod connection;
 mod conversion;
 mod game;
 mod hud;
+mod loadout;
 mod lockstep_speed;
 mod match_clock;
 mod playback;
+mod rendering;
+mod state_setting;
 
 /// The default port that we can use to talk to RLBot
 const RLBOT_PORT: u16 = 23233;

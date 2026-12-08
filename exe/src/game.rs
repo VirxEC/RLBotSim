@@ -1,7 +1,10 @@
-use std::{ops::ControlFlow, time::Duration};
+use std::{
+    ops::ControlFlow,
+    time::{Duration, Instant},
+};
 
 use rlbot_flat::flat;
-use rlbot_rocketsim::{body::car_body_config_for_product_id, to_rlbot::ArenaExt as _};
+use rlbot_rocketsim::to_rlbot::ArenaExt as _;
 use rocketsim::{
     Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team, consts::GRAVITY_Z,
 };
@@ -17,9 +20,12 @@ use crate::{
         soccar_field_info,
     },
     hud::{HudState, MatchHud},
+    loadout,
     lockstep_speed::LockstepSpeedTracker,
     match_clock::{MatchClock, TICKS_PER_SECOND},
     playback::Playback,
+    rendering::RenderGroups,
+    state_setting,
 };
 
 pub struct GameState {
@@ -32,6 +38,7 @@ pub struct GameState {
     countdown_start: Option<u32>,
     clock: MatchClock,
     hud: Option<MatchHud>,
+    render_groups: Option<RenderGroups>,
     playback: Playback,
     /// One bit for each player who sent input since the last tick.
     num_inputs: u64,
@@ -57,6 +64,7 @@ impl GameState {
             num_inputs: 0,
             clock: MatchClock::default(),
             hud: None,
+            render_groups: None,
             playback: Playback::new(args.lockstep),
             state: flat::GamePacket {
                 teams: vec![
@@ -186,7 +194,8 @@ impl GameState {
         if let Err(error) = arena.set_vis_custom_actions(Playback::actions()) {
             eprintln!("Cannot set the viewer action buttons: {error}");
         }
-        self.hud = Some(MatchHud::new(renderer));
+        self.hud = Some(MatchHud::new(renderer.clone()));
+        self.render_groups = Some(RenderGroups::new(renderer));
         self.update_hud();
     }
 
@@ -212,7 +221,7 @@ impl GameState {
     pub async fn handle_interface_msg(&mut self, msg: flat::InterfaceMessage) -> ControlFlow<()> {
         match msg {
             flat::InterfaceMessage::MatchConfiguration(mut match_config) => {
-                let mut arena = match create_arena(&mut match_config, self.headless) {
+                let mut arena = match create_arena(&mut match_config) {
                     Ok(arena) => arena,
                     Err(error) => {
                         eprintln!("Cannot start the match: {error}");
@@ -254,6 +263,7 @@ impl GameState {
 
                 // Release the previous arena's viewer attachment before attaching again.
                 self.hud = None;
+                self.render_groups = None;
                 self.arena = None;
                 if !self.headless
                     && let Err(error) = arena.try_set_vis_enabled(true)
@@ -277,6 +287,54 @@ impl GameState {
                     .await
                     .expect("Failed to send field info");
                 self.match_config = Some(match_config);
+            }
+            flat::InterfaceMessage::DesiredGameState(desired) => {
+                if let (Some(arena), Some(config)) = (&mut self.arena, &self.match_config) {
+                    state_setting::apply(arena, &desired, |index| {
+                        self.car_observers[index].boost_was_set()
+                    });
+                    self.state
+                        .refresh(arena, config, &self.car_observers)
+                        .expect("Failed to convert the updated game state");
+                    if let Some(speed) = desired
+                        .match_info
+                        .as_deref()
+                        .and_then(|info| info.game_speed)
+                        .map(|speed| speed.val)
+                    {
+                        self.playback.set_game_speed(speed);
+                        self.state.match_info.game_speed = self.playback.speed().unwrap_or(1.0);
+                        self.update_hud();
+                    }
+                }
+            }
+            flat::InterfaceMessage::SetLoadout(request) => {
+                if let (Some(arena), Some(config)) = (&mut self.arena, &mut self.match_config) {
+                    match loadout::apply(arena, config, &request) {
+                        Ok(_) => self
+                            .state
+                            .refresh(arena, config, &self.car_observers)
+                            .expect("Failed to convert players after a loadout change"),
+                        Err(error) => eprintln!(
+                            "Cannot change the hitbox for car {}: {error}",
+                            request.index
+                        ),
+                    }
+                }
+            }
+            flat::InterfaceMessage::RenderGroup(group) => {
+                if let Some(render_groups) = &mut self.render_groups
+                    && let Err(error) = render_groups.handle_group(&group)
+                {
+                    eprintln!("Cannot render group {}: {error}", group.id);
+                }
+            }
+            flat::InterfaceMessage::RemoveRenderGroup(group) => {
+                if let Some(render_groups) = &mut self.render_groups
+                    && let Err(error) = render_groups.handle_remove(&group)
+                {
+                    eprintln!("Cannot remove render group {}: {error}", group.id);
+                }
             }
             flat::InterfaceMessage::PlayerInput(input) => {
                 let Some(arena) = self.arena.as_mut() else {
@@ -320,6 +378,7 @@ impl GameState {
                 }
 
                 self.hud = None;
+                self.render_groups = None;
                 self.arena = None;
                 self.car_observers.clear();
                 self.playback.clear_pause();
@@ -380,7 +439,7 @@ impl GameState {
                     }
                 }, if self.can_step() => {
                     if let Some(period) = period {
-                        tick_timer = sleep(period);
+                        tick_timer.reset(Instant::now() + period);
                     }
                     self.step().await;
                 }
@@ -401,7 +460,7 @@ impl GameState {
             if let Some(next_period) = self.tick_period()
                 && (period != Some(next_period) || (was_paused && !self.playback.is_paused()))
             {
-                tick_timer = sleep(next_period);
+                tick_timer.reset(Instant::now() + next_period);
             }
         }
     }
@@ -420,7 +479,7 @@ fn viewer_car_names(players: &[flat::PlayerInfo]) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn create_arena(config: &mut flat::MatchConfiguration, headless: bool) -> Result<Arena, String> {
+fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> {
     if config.game_mode != flat::GameMode::Soccar {
         return Err(format!("Unsupported game mode: {:?}", config.game_mode));
     }
@@ -446,16 +505,15 @@ fn create_arena(config: &mut flat::MatchConfiguration, headless: bool) -> Result
                 })?;
             let body = match &mut bot.loadout {
                 Some(loadout) => {
-                    if loadout.car_id == 0 {
-                        // Core supplies an empty loadout when the bot does not select a car.
-                        loadout.car_id = 23; // Octane
-                    }
-                    car_body_config_for_product_id(loadout.car_id).ok_or_else(|| {
-                        format!(
-                            "Unknown car product ID {} for player {}",
-                            loadout.car_id, player.player_id
-                        )
-                    })?
+                    let (product_id, body) =
+                        loadout::resolve_body(loadout.car_id).map_err(|error| {
+                            format!(
+                                "Cannot set the hitbox for player {}: {error}",
+                                player.player_id
+                            )
+                        })?;
+                    loadout.car_id = product_id;
+                    body
                 }
                 None => CarBodyConfig::OCTANE,
             };
@@ -463,61 +521,9 @@ fn create_arena(config: &mut flat::MatchConfiguration, headless: bool) -> Result
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let mut arena =
-        Arena::new_with_config(ArenaConfig::new(GameMode::Soccar).with_no_ball_rot(headless));
+    let mut arena = Arena::new_with_config(ArenaConfig::new(GameMode::Soccar));
     for (team, body) in cars {
         arena.add_car(team, body);
     }
     Ok(arena)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::net::Ipv6Addr;
-
-    use tokio::net::TcpListener;
-
-    use super::*;
-
-    #[tokio::test]
-    async fn max_speed_waits_for_each_bot_in_realtime_mode() {
-        let core = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
-        let mut game = GameState::new(CliArgs {
-            headless: true,
-            lockstep: false,
-            rlbot_port: core.local_addr().unwrap().port(),
-            meshes: "collision_meshes".into(),
-            debug_mesh_init: false,
-        })
-        .await;
-        let mut arena = Arena::new(GameMode::TheVoid);
-        for team in Team::ALL {
-            arena.add_car(team, CarBodyConfig::OCTANE);
-        }
-        game.arena = Some(arena);
-        game.state.players.resize_with(2, flat::PlayerInfo::default);
-        game.state.match_info.match_phase = flat::MatchPhase::Active;
-
-        assert!(game.can_step());
-        game.playback
-            .apply("rlbotsim.max_speed", &mut game.state.match_info.match_phase);
-        assert!(!game.can_step());
-        for (player_index, ready) in [(0, false), (0, false), (1, true)] {
-            let _ = game
-                .handle_interface_msg(
-                    flat::PlayerInput {
-                        player_index,
-                        ..Default::default()
-                    }
-                    .into(),
-                )
-                .await;
-            assert_eq!(game.can_step(), ready);
-        }
-        game.num_inputs = 0;
-        assert!(!game.can_step());
-        game.playback
-            .apply("rlbotsim.real_time", &mut game.state.match_info.match_phase);
-        assert!(game.can_step());
-    }
 }

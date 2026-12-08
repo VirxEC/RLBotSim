@@ -15,7 +15,7 @@ rocketsim = "0.4.1"
 rocketsim_vis = "0.4.1"
 thiserror = "2.0.3"
 tokio = { version = "1.36.0", features = ["io-util", "macros", "net", "rt"] }
-tokio-hrtime = "0.1.9"
+tokio-hrtime = "0.1.10"
 
 [lints.clippy]
 all = "warn"

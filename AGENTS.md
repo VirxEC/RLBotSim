@@ -48,10 +48,9 @@ The workspace has one crate, `exe` (`rlbot_sim`). It uses Rust 2024.
 
 Use `tokio_hrtime`, not `tokio::time`. The tokio `time` feature is not enabled.
 
-Do not reuse a completed `tokio_hrtime::Sleep` with `Sleep::reset`. In 0.1.9,
-`reset` does not clear the `elapsed` flag, so the next poll returns `Ready`
-immediately. Create a new `sleep` for each deadline. Keep this pattern until
-https://github.com/ruihe774/tokio-hrtime/issues/3 is fixed.
+The tick loop reuses one `Sleep` and rearms it with `Sleep::reset`. Version
+0.1.10 fixes the bug where `reset` did not clear `elapsed`. Do not downgrade
+below 0.1.10. See https://github.com/ruihe774/tokio-hrtime/issues/3.
 
 The runtime is `#[tokio::main(flavor = "current_thread")]`. Do not switch to a
 runtime without the I/O driver. `tokio-hrtime` needs it on Unix.
@@ -86,7 +85,7 @@ runtime without the I/O driver. `tokio-hrtime` needs it on Unix.
 - `rlbot-rocketsim 0.4.1` - RLBot conversion helpers.
 - `rocketsim_vis 0.4.1` - viewer client.
 - `tokio 1.x` with `io-util`, `macros`, `net`, and `rt`.
-- `tokio-hrtime 0.1.9` - high-resolution timers.
+- `tokio-hrtime 0.1.10` - high-resolution timers.
 
 Prefer the standard library and the existing crates. Add a dependency only when
 the task needs it.

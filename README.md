@@ -32,12 +32,29 @@ The backend supports Soccar matches with custom bots. It uses Octane when a
 bot does not specify a car. If a bot specifies an unknown car product ID, the
 backend logs the player ID and does not start the match.
 
+### Bot commands
+
+`DesiredGameState` can change ball and car position, rotation, linear and
+angular velocity, car boost, gravity, and game speed. Unset components keep
+their values. A gravity value of `0` restores standard gravity. Game speed
+accepts finite positive values and uses a range of `0.05x` to `4x`. Lockstep
+still waits for bot input. Rocket League console commands are not supported.
+
+`SetLoadout` accepts a car product ID and changes the car's RocketSim hitbox
+family. It does not apply paint or other cosmetics. The car keeps its slot,
+pose, and controls. A change can reset transient contacts for rebuilt bodies.
+
 ### Viewer
 
 Rendered mode is the default. The backend uses `rocketsim_vis` 0.4.1 to attach
 to `rocketsim-viewer` at `127.0.0.1:39201`. If the viewer is missing or does
 not start, the backend continues without rendering. The match does not stop.
 `--headless` skips the viewer attach.
+
+Bot render groups support lines, polylines, screen text, world text, and
+screen rectangles. Lines can follow a car or the ball. The viewer does not
+support `Rect3D`, text attached to a car or ball, or world offsets on relative
+anchors. Replacing or removing a render group affects only its sender's group.
 
 The viewer shows each bot's name above its car. Use **Car name tags** in the
 viewer settings to turn the tags on or off.

@@ -560,9 +560,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-hrtime"
-version = "0.1.9"
+version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7067c93cd9a9908e96e220a51f73dc0f172ee471dcd93b4fa40026982b6e2ef4"
+checksum = "3a71d215f2b53592beff915f2f225eda4b7b4b4041d129d35637d73b21b6bbcb"
 dependencies = [
  "cfg-if",
  "libc",
