@@ -5,11 +5,12 @@
 - Uses [rlbot_flat](https://github.com/RLBot/rust-interface/tree/master/rlbot_flat) to communicate over TCP with RLBotServer
 - Uses a single-threaded tokio runtime with [async-timer](https://crates.io/crates/async-timer) for high-resolution sleeping on Linux/MacOS
 - Lockstep allows running games as fast as the bots in a match will allow
+- Sends frames to the separate [rocketsim-viewer](https://crates.io/crates/rocketsim_viewer) application in rendered mode
 - Headless games to run matches without rendering them
 
 ## Usage
 
-See command lines options with `cargo r -r -- --help`:
+See command line options with `cargo r -r -- --help`:
 
 ```
 Usage: rlbot_sim [OPTIONS]
@@ -24,9 +25,68 @@ Options:
   -V, --version                  Print version
 ```
 
+`--rlbot-port` is the RLBotServer Core sim/game port. The backend connects to
+this port. Start Core on the same port before you start the backend.
+
+The backend supports Soccar matches with custom bots. It uses Octane when a
+bot does not specify a car. If a bot specifies an unknown car product ID, the
+backend logs the player ID and does not start the match.
+
+### Viewer
+
+Rendered mode is the default. The backend uses `rocketsim_vis` 0.4.1 to attach
+to `rocketsim-viewer` at `127.0.0.1:39201`. If the viewer is missing or does
+not start, the backend continues without rendering. The match does not stop.
+`--headless` skips the viewer attach.
+
+The viewer needs a desktop display and OpenGL 3.3 support. The launcher uses
+the path in `ROCKETSIM_VIEWER` when the variable is set. Otherwise it looks
+for `rocketsim-viewer` beside the backend executable and then on `PATH`.
+
+Install the viewer before a rendered run. The crate is `rocketsim_viewer`.
+The installed binary is `rocketsim-viewer`.
+
+```sh
+cargo install --locked rocketsim_viewer --version 0.4.1
+```
+
+A source build needs your platform's graphics libraries. On Linux, install
+`pkg-config` and the `libudev` development package. On Debian or Ubuntu, the
+packages are `pkg-config` and `libudev-dev`.
+
+If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall),
+install a prebuilt binary:
+
+```sh
+cargo binstall rocketsim_viewer@0.4.1
+```
+
+A prebuilt binary is available for `x86_64-unknown-linux-gnu`. If no prebuilt
+binary matches your platform, `cargo binstall` builds from source. That build
+has the same requirements as `cargo install`.
+
+The backend starts the viewer if needed. To start it yourself on the default
+port, run:
+
+```sh
+rocketsim-viewer
+```
+
 ### Running through cargo
 
-- Run a real-time match with the visualizer: `cargo r -r`
-- Run without visualizer: `cargo r -r -- --headless`
-- Run without visualizer + faster than real-time: `cargo r -r -- --headless --lockstep`
-  - Lockstep waits for inputs from all bots to arrive and then immediately steps and sends out the next `GamePacket`. If the bots are running slower than real-time, _lockstep will also run slower_.
+- Run a real-time match with the viewer: `cargo r -r`
+- Run without the viewer: `cargo r -r -- --headless`
+- Run without the viewer + faster than real-time: `cargo r -r -- --headless --lockstep`
+  - Lockstep waits for input from all bots before it sends the next `GamePacket`.
+
+## Tests
+
+Run `cargo test --locked` for the unit tests. If `collision_meshes/` contains
+the Soccar meshes, run the TCP integration test:
+
+```sh
+cargo test --locked --test soccar_lockstep -- --ignored
+```
+
+The integration test starts the backend and sends packets from a test TCP
+server. It does not need Core or the viewer.

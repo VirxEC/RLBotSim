@@ -1,126 +1,122 @@
-use rlbot_flat::flat;
-use rocketsim::{Arena, ArenaEvent, CarControls, CarState, GameMode, Mat3A, Team, Vec3A};
+use rlbot_flat::{flat, glam::EulerRot};
+use rlbot_rocketsim::{
+    CarConversionHistory,
+    to_rlbot::{ToRlbotError, car_to_player_info, car_to_player_info_with_observation},
+};
+use rocketsim::{
+    Arena, ArenaEvent, CarControls, PhysState, Team, Vec3A,
+    consts::{TICK_TIME, ball, goal},
+    rlbot::v5::CarObserver,
+};
 
-// custom from/into traits to convert between flat and rocketsim types
-pub trait FromThis<T> {
-    fn from_this(value: T) -> Self;
-}
-
-pub trait IntoThat<T> {
-    fn into_that(self) -> T;
-}
-
-// impl intothat for all types that implement fromthis
-impl<T, U> IntoThat<U> for T
-where
-    U: FromThis<T>,
-{
-    fn into_that(self) -> U {
-        U::from_this(self)
+pub fn car_controls(input: flat::ControllerState) -> CarControls {
+    CarControls {
+        throttle: input.throttle,
+        steer: input.steer,
+        pitch: input.pitch,
+        yaw: input.yaw,
+        roll: input.roll,
+        jump: input.jump,
+        boost: input.boost,
+        handbrake: input.handbrake,
     }
 }
 
-impl FromThis<flat::GameMode> for GameMode {
-    fn from_this(value: flat::GameMode) -> Self {
-        match value {
-            flat::GameMode::Soccar => Self::Soccar,
-            flat::GameMode::Hoops => Self::Hoops,
-            flat::GameMode::Heatseeker => Self::Heatseeker,
-            flat::GameMode::Snowday => Self::Snowday,
-            flat::GameMode::Dropshot => Self::Dropshot,
-            game_mode => unimplemented!("Unsupported game mode: {:?}", game_mode),
+fn ball_physics(state: PhysState) -> flat::Physics {
+    // RLBot negates pitch and roll relative to glam's ZYX convention.
+    let (yaw, pitch, roll) = state.rot_mat.to_euler(EulerRot::ZYX);
+    flat::Physics {
+        location: state.pos.into(),
+        rotation: flat::Rotator {
+            pitch: -pitch,
+            yaw,
+            roll: -roll,
+        },
+        velocity: state.vel.into(),
+        angular_velocity: state.ang_vel.into(),
+    }
+}
+
+pub fn ball_info(arena: &Arena) -> flat::BallInfo {
+    flat::BallInfo {
+        physics: ball_physics(arena.get_ball_state().phys),
+        shape: flat::CollisionShape::SphereShape(Box::new(flat::SphereShape {
+            diameter: 2.0 * ball::get_radius(arena.game_mode()),
+        })),
+        charge_level: -1,
+        target_speed: 0.0,
+    }
+}
+
+pub fn boost_pad_state(arena: &Arena, index: usize) -> flat::BoostPadState {
+    let state = arena.get_boost_pad_state(index);
+    flat::BoostPadState {
+        is_active: state.is_active(),
+        timer: state.cooldown,
+    }
+}
+
+pub fn soccar_field_info(arena: &Arena) -> flat::FieldInfo {
+    flat::FieldInfo {
+        boost_pads: (0..arena.num_boost_pads())
+            .map(|index| {
+                let config = arena.get_boost_pad_config(index);
+                flat::BoostPad {
+                    location: config.pos.into(),
+                    is_full_boost: config.is_big,
+                }
+            })
+            .collect(),
+        goals: Team::ALL
+            .into_iter()
+            .map(|team| flat::GoalInfo {
+                team_num: team as i32,
+                location: goal::get_goal_face_center(team).into(),
+                direction: if team == Team::Blue {
+                    Vec3A::Y
+                } else {
+                    Vec3A::NEG_Y
+                }
+                .into(),
+                width: goal::SOCCAR_GOAL_HALF_WIDTH,
+                height: goal::SOCCAR_GOAL_HEIGHT / 2.0,
+            })
+            .collect(),
+        tiles: Vec::new(),
+    }
+}
+
+pub fn reset_kickoff(arena: &mut Arena, observers: &mut [CarObserver]) {
+    arena.reset_to_random_kickoff(None);
+    observers.fill(CarObserver::new());
+}
+
+fn refresh_player(
+    player: &mut flat::PlayerInfo,
+    arena: &Arena,
+    config: &flat::PlayerConfiguration,
+    observer: &CarObserver,
+    index: usize,
+) -> Result<(), ToRlbotError> {
+    let (info, state) = arena.get_car_info_and_state(index);
+    let mut next = match car_to_player_info_with_observation(
+        info,
+        state,
+        config,
+        CarConversionHistory::default(),
+        observer.read(),
+    ) {
+        // Keep the old pose marked as demolished until the new body spawns.
+        Err(ToRlbotError::RespawnPhysicsUnavailable { .. }) => {
+            car_to_player_info(info, state, config)?
         }
-    }
-}
-
-impl FromThis<Vec3A> for Box<flat::BoxShape> {
-    fn from_this(value: Vec3A) -> Self {
-        let mut out = Self::default();
-        out.length = value.x;
-        out.width = value.y;
-        out.height = value.z;
-
-        out
-    }
-}
-
-impl FromThis<&CarState> for flat::AirState {
-    fn from_this(value: &CarState) -> Self {
-        // todo: figure out how to determine flat::AirState::DoubleJumping
-        if value.is_jumping {
-            Self::Jumping
-        } else if value.is_auto_flipping || value.is_flipping {
-            Self::Dodging
-        } else if value.is_on_ground {
-            Self::OnGround
-        } else {
-            Self::InAir
-        }
-    }
-}
-
-impl FromThis<flat::Rotator> for Mat3A {
-    fn from_this(rotator: flat::Rotator) -> Self {
-        let (sp, cp) = rotator.pitch.sin_cos();
-        let (sy, cy) = rotator.yaw.sin_cos();
-        let (sr, cr) = rotator.roll.sin_cos();
-
-        Self::from_cols(
-            Vec3A::new(cp * cy, cp * sy, sp),
-            Vec3A::new(cy * sp * sr - cr * sy, sy * sp * sr + cr * cy, -cp * sr),
-            Vec3A::new(-cr * cy * sp - sr * sy, -cr * sy * sp + sr * cy, cp * cr),
-        )
-    }
-}
-
-impl FromThis<Mat3A> for flat::Rotator {
-    fn from_this(value: Mat3A) -> Self {
-        Self {
-            pitch: value.x_axis.z.atan2(value.x_axis.x.hypot(value.x_axis.y)),
-            yaw: value.x_axis.y.atan2(value.x_axis.x),
-            roll: (-value.y_axis.z).atan2(value.z_axis.z),
-        }
-    }
-}
-
-impl FromThis<flat::ControllerState> for CarControls {
-    fn from_this(value: flat::ControllerState) -> Self {
-        Self {
-            throttle: value.throttle,
-            steer: value.steer,
-            pitch: value.pitch,
-            yaw: value.yaw,
-            roll: value.roll,
-            jump: value.jump,
-            boost: value.boost,
-            handbrake: value.handbrake,
-        }
-    }
-}
-
-impl FromThis<CarControls> for flat::ControllerState {
-    fn from_this(value: CarControls) -> Self {
-        Self {
-            throttle: value.throttle,
-            steer: value.steer,
-            pitch: value.pitch,
-            yaw: value.yaw,
-            roll: value.roll,
-            jump: value.jump,
-            boost: value.boost,
-            handbrake: value.handbrake,
-            use_item: false,
-        }
-    }
-}
-
-impl FromThis<Vec3A> for flat::Vector2 {
-    fn from_this(value: Vec3A) -> Self {
-        Self {
-            x: value.x,
-            y: value.y,
-        }
-    }
+        result => result?,
+    };
+    next.score_info = player.score_info;
+    next.latest_touch = player.latest_touch.take();
+    next.accolades = std::mem::take(&mut player.accolades);
+    *player = next;
+    Ok(())
 }
 
 pub trait GamePacketExt {
@@ -129,7 +125,8 @@ pub trait GamePacketExt {
         arena: &mut Arena,
         match_config: &flat::MatchConfiguration,
         match_length: u32,
-    );
+        observers: &mut [CarObserver],
+    ) -> Result<(), ToRlbotError>;
 }
 
 impl GamePacketExt for flat::GamePacket {
@@ -138,9 +135,8 @@ impl GamePacketExt for flat::GamePacket {
         arena: &mut Arena,
         match_config: &flat::MatchConfiguration,
         match_length: u32,
-    ) {
-        use rocketsim::consts::TICK_TIME;
-
+        observers: &mut [CarObserver],
+    ) -> Result<(), ToRlbotError> {
         let events = arena.step_tick();
 
         self.match_info.frame_num += 1;
@@ -150,30 +146,31 @@ impl GamePacketExt for flat::GamePacket {
             match event {
                 ArenaEvent::CarHitBall(info) => {
                     let player = &mut self.players[info.car_idx];
-                    let mut touch = Box::<flat::Touch>::default();
-                    touch.ball_index = 0;
-                    touch.location = info.contact_point.into();
-                    touch.normal = info.extra_hit_vel.into();
-                    touch.game_seconds = self.match_info.seconds_elapsed;
-
-                    player.latest_touch = Some(touch);
+                    player.latest_touch = Some(Box::new(flat::Touch {
+                        ball_index: 0,
+                        location: info.contact_point.into(),
+                        normal: info.extra_hit_vel.into(),
+                        game_seconds: self.match_info.seconds_elapsed,
+                    }));
 
                     if self.match_info.match_phase == flat::MatchPhase::Kickoff {
                         self.match_info.match_phase = flat::MatchPhase::Active;
                     }
                 }
-                ArenaEvent::CarHitCar(info) => {
-                    if info.is_demo {
-                        println!(
-                            "{} demolished {}",
-                            self.players[info.bumper_car_idx].name,
-                            self.players[info.victim_car_idx].name
-                        );
-                        self.players[info.bumper_car_idx].score_info.demolitions += 1;
-                    }
+                ArenaEvent::CarHitCar(info) if info.is_demo => {
+                    println!(
+                        "{} demolished {}",
+                        self.players[info.bumper_car_idx].name,
+                        self.players[info.victim_car_idx].name
+                    );
+                    self.players[info.bumper_car_idx].score_info.demolitions += 1;
                 }
                 _ => {}
             }
+        }
+
+        for (index, observer) in observers.iter_mut().enumerate() {
+            observer.update(arena.get_car_state(index), arena.mutator_config());
         }
 
         if match_length == 0 {
@@ -190,7 +187,7 @@ impl GamePacketExt for flat::GamePacket {
                 // if the score is tied, go into overtime instead of ending the match
                 println!("Overtime!");
                 self.match_info.is_overtime = true;
-                arena.reset_to_random_kickoff();
+                reset_kickoff(arena, observers);
                 self.match_info.match_phase = if match_config.instant_start {
                     flat::MatchPhase::Kickoff
                 } else {
@@ -232,7 +229,7 @@ impl GamePacketExt for flat::GamePacket {
                 println!("That was overtime, and the game is over!");
                 self.match_info.match_phase = flat::MatchPhase::Ended;
             } else {
-                arena.reset_to_random_kickoff();
+                reset_kickoff(arena, observers);
                 self.match_info.match_phase = if match_config.instant_start {
                     flat::MatchPhase::Kickoff
                 } else {
@@ -241,54 +238,22 @@ impl GamePacketExt for flat::GamePacket {
             }
         }
 
-        {
-            let ball = arena.get_ball_state();
-            let phys = &mut self.balls[0].physics;
-            phys.location = ball.pos.into();
-            phys.velocity = ball.vel.into();
-            phys.rotation = ball.rot_mat.into_that();
-            phys.angular_velocity = ball.ang_vel.into();
+        self.balls[0].physics = ball_physics(arena.get_ball_state().phys);
+
+        for (index, pad) in self.boost_pads.iter_mut().enumerate() {
+            *pad = boost_pad_state(arena, index);
         }
 
-        for pad_idx in 0..arena.num_boost_pads() {
-            let state = arena.get_boost_pad_state(pad_idx);
-            let pad = &mut self.boost_pads[pad_idx];
-            pad.is_active = state.is_active();
-            pad.timer = state.cooldown;
+        for (index, (player, observer)) in self.players.iter_mut().zip(observers).enumerate() {
+            refresh_player(
+                player,
+                arena,
+                &match_config.player_configurations[index],
+                observer,
+                index,
+            )?;
         }
 
-        for car_idx in 0..arena.num_cars() {
-            use rocketsim::consts::car;
-
-            let state = arena.get_car_state(car_idx);
-            let player = &mut self.players[car_idx];
-
-            let phys = &mut player.physics;
-            phys.location = state.pos.into();
-            phys.velocity = state.vel.into();
-            phys.rotation = state.rot_mat.into_that();
-            phys.angular_velocity = state.ang_vel.into();
-
-            player.air_state = state.into_that();
-            let dodge_time = car::jump::DOUBLEJUMP_MAX_DELAY - state.air_time_since_jump;
-            player.dodge_timeout = if state.is_on_ground || dodge_time <= 0.0 {
-                -1.0
-            } else {
-                dodge_time
-            };
-            player.demolished_timeout = if state.is_demoed {
-                state.demo_respawn_timer
-            } else {
-                -1.0
-            };
-            player.is_supersonic = state.is_supersonic;
-            player.boost = state.boost;
-            player.last_input = state.controls.into_that();
-            player.has_jumped = state.has_jumped;
-            player.has_double_jumped = state.has_double_jumped;
-            player.has_dodged = state.has_flipped;
-            player.dodge_elapsed = state.flip_time;
-            player.dodge_dir = state.flip_rel_torque.normalize_or_zero().into_that();
-        }
+        Ok(())
     }
 }

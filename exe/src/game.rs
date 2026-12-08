@@ -2,27 +2,35 @@ use std::{ops::ControlFlow, time::Duration};
 
 use async_timer::Interval;
 use rlbot_flat::flat;
-use rocketsim::{Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team, Vec3A};
+use rlbot_rocketsim::{body::car_body_config_for_product_id, to_rlbot::ArenaExt as _};
+use rocketsim::{
+    Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team,
+    consts::{GRAVITY_Z, TICK_TIME},
+    rlbot::v5::CarObserver,
+};
+use rocketsim_vis::ArenaVisExt as _;
 use tokio::select;
 
 use crate::{
     CliArgs,
     connection::{RLBotConnection, connect_rlbot},
-    conversion::{GamePacketExt, IntoThat},
+    conversion::{
+        GamePacketExt, ball_info, boost_pad_state, car_controls, reset_kickoff, soccar_field_info,
+    },
     lockstep_speed::LockstepSpeedTracker,
 };
 
 pub struct GameState {
     connection: RLBotConnection,
-    default_config: ArenaConfig,
     arena: Option<Arena>,
+    car_observers: Vec<CarObserver>,
     match_config: Option<Box<flat::MatchConfiguration>>,
     headless: bool,
     lockstep: bool,
     countdown_start: Option<u32>,
     /// length of the match in physics ticks
     match_length: u32,
-    /// the number of inputs received since the last time step
+    /// One bit for each player who sent input since the last tick.
     num_inputs: u64,
     state: flat::GamePacket,
     lockstep_speed: LockstepSpeedTracker,
@@ -36,15 +44,10 @@ impl GameState {
     pub async fn new(args: CliArgs) -> Self {
         let connection = connect_rlbot(args.rlbot_port).await;
 
-        let default_config = ArenaConfig {
-            no_ball_rot: args.headless,
-            ..Default::default()
-        };
-
         Self {
             connection,
-            default_config,
             arena: None,
+            car_observers: Vec::new(),
             match_config: None,
             headless: args.headless,
             lockstep: args.lockstep,
@@ -52,10 +55,6 @@ impl GameState {
             num_inputs: 0,
             match_length: 0,
             state: flat::GamePacket {
-                balls: Vec::with_capacity(1),
-                players: Vec::with_capacity(6),
-                match_info: Box::default(),
-                boost_pads: Vec::new(),
                 teams: vec![
                     flat::TeamInfo {
                         team_index: 0,
@@ -66,6 +65,7 @@ impl GameState {
                         score: 0,
                     },
                 ],
+                ..flat::GamePacket::default()
             },
             lockstep_speed: LockstepSpeedTracker::new(
                 Duration::from_secs(1),
@@ -79,7 +79,7 @@ impl GameState {
             return;
         };
 
-        let Some(match_config) = self.match_config.as_deref_mut() else {
+        let Some(match_config) = self.match_config.as_deref() else {
             return;
         };
 
@@ -126,7 +126,14 @@ impl GameState {
         }
 
         self.num_inputs = 0;
-        self.state.step(arena, match_config, self.match_length);
+        self.state
+            .step(
+                arena,
+                match_config,
+                self.match_length,
+                &mut self.car_observers,
+            )
+            .expect("Failed to convert simulated players");
         self.connection
             .send_packet(self.state.clone())
             .await
@@ -135,8 +142,14 @@ impl GameState {
 
     pub async fn handle_interface_msg(&mut self, msg: flat::InterfaceMessage) -> ControlFlow<()> {
         match msg {
-            flat::InterfaceMessage::MatchConfiguration(match_config) => {
-                use rocketsim::consts::{GRAVITY_Z, TICK_TIME};
+            flat::InterfaceMessage::MatchConfiguration(mut match_config) => {
+                let mut arena = match create_arena(&mut match_config, self.headless) {
+                    Ok(arena) => arena,
+                    Err(error) => {
+                        eprintln!("Cannot start the match: {error}");
+                        return ControlFlow::Continue(());
+                    }
+                };
 
                 assert_eq!(self.state.teams.len(), 2);
                 for team in &mut self.state.teams {
@@ -149,6 +162,7 @@ impl GameState {
                     .map_or(flat::MatchLengthMutator::FiveMinutes, |m| m.match_length);
 
                 self.num_inputs = 0;
+                self.countdown_start = None;
                 self.match_length = match match_length {
                     flat::MatchLengthMutator::FiveMinutes => 5 * 60 * u32::from(Self::TPS),
                     flat::MatchLengthMutator::TenMinutes => 10 * 60 * u32::from(Self::TPS),
@@ -156,9 +170,6 @@ impl GameState {
                     flat::MatchLengthMutator::Unlimited => 0,
                 };
 
-                self.state.balls.clear();
-                self.state.players.clear();
-                self.state.boost_pads.clear();
                 self.state.match_info.seconds_elapsed = 0.0;
                 self.state.match_info.frame_num = 0;
                 self.state.match_info.game_speed = 1.0;
@@ -177,143 +188,30 @@ impl GameState {
 
                 self.lockstep_speed.reset();
 
-                let game_mode = match_config.game_mode.into_that();
+                self.car_observers
+                    .resize(arena.num_cars(), CarObserver::new());
+                reset_kickoff(&mut arena, &mut self.car_observers);
 
-                let mut arena = Arena::new_with_config(game_mode, self.default_config.clone());
-                arena.set_vis_enabled(!self.headless);
-
-                assert!(
-                    match_config.player_configurations.len() <= 64,
-                    "RLBotSim does not support more than 64 players!"
-                );
-                for player in &match_config.player_configurations {
-                    match player.variety {
-                        flat::PlayerClass::PsyonixBot(_) => {
-                            unimplemented!("Psyonix bots will not be implemented")
-                        }
-                        flat::PlayerClass::Human(_) => todo!("Human players are not supported yet"),
-                        flat::PlayerClass::CustomBot(_) => {}
-                    }
-
-                    let team = u8::try_from(player.team)
-                        .ok()
-                        .and_then(|team| Team::try_from(team).ok())
-                        .expect("Invalid player team");
-
-                    arena.add_car(team, CarBodyConfig::OCTANE);
-                }
-
+                // Release the previous arena's viewer attachment before attaching again.
+                self.arena = None;
+                if !self.headless
+                    && let Err(error) = arena.try_set_vis_enabled(true)
                 {
-                    use rocketsim::consts::goal;
-
-                    let field_info = flat::FieldInfo {
-                        boost_pads: (0..arena.num_boost_pads())
-                            .map(|i| {
-                                let config = arena.get_boost_pad_config(i);
-
-                                flat::BoostPad {
-                                    location: config.pos.into(),
-                                    is_full_boost: config.is_big,
-                                }
-                            })
-                            .collect(),
-                        goals: match game_mode {
-                            GameMode::Soccar => vec![
-                                flat::GoalInfo {
-                                    team_num: 0,
-                                    location: goal::get_goal_face_center(Team::Blue).into(),
-                                    direction: Vec3A::Y.into(),
-                                    width: goal::SOCCAR_GOAL_HALF_WIDTH,
-                                    height: goal::SOCCAR_GOAL_HEIGHT / 2.0,
-                                },
-                                flat::GoalInfo {
-                                    team_num: 1,
-                                    location: goal::get_goal_face_center(Team::Orange).into(),
-                                    direction: Vec3A::NEG_Y.into(),
-                                    width: goal::SOCCAR_GOAL_HALF_WIDTH,
-                                    height: goal::SOCCAR_GOAL_HEIGHT / 2.0,
-                                },
-                            ],
-                            mode => todo!("Goal info for game mode {mode:?} is not implemented"),
-                        },
-                    };
-
-                    self.connection
-                        .send_packet(field_info)
-                        .await
-                        .expect("Failed to send field info");
+                    eprintln!("Cannot attach the RocketSim viewer: {error}");
                 }
 
-                arena.reset_to_random_kickoff();
+                self.state.boost_pads = (0..arena.num_boost_pads())
+                    .map(|index| boost_pad_state(&arena, index))
+                    .collect();
+                self.state.balls = vec![ball_info(&arena)];
+                self.state.players = arena
+                    .to_rlbot_players(&match_config)
+                    .expect("Failed to convert the initial players");
 
-                self.state.boost_pads.reserve(arena.num_boost_pads());
-                for pad_idx in 0..arena.num_boost_pads() {
-                    let state = arena.get_boost_pad_state(pad_idx);
-
-                    self.state.boost_pads.push(flat::BoostPadState {
-                        is_active: state.is_active(),
-                        timer: state.cooldown,
-                    });
-                }
-
-                {
-                    use rocketsim::consts::ball;
-
-                    let ball = arena.get_ball_state();
-                    let mut ball_shape = Box::<flat::SphereShape>::default();
-                    ball_shape.diameter = ball::get_radius(game_mode);
-
-                    self.state.balls.push(flat::BallInfo {
-                        physics: flat::Physics {
-                            location: ball.pos.into(),
-                            velocity: ball.vel.into(),
-                            rotation: ball.rot_mat.into_that(),
-                            angular_velocity: ball.ang_vel.into(),
-                        },
-                        shape: flat::CollisionShape::SphereShape(ball_shape),
-                    });
-                }
-
-                self.state.players.reserve(arena.num_cars());
-                for car_idx in 0..arena.num_cars() {
-                    let player_info = &match_config.player_configurations[car_idx];
-                    let (is_bot, name) = match &player_info.variety {
-                        flat::PlayerClass::CustomBot(info) => (true, info.name.clone()),
-                        flat::PlayerClass::Human(_) => (false, String::from("Human")),
-                        flat::PlayerClass::PsyonixBot(_) => unreachable!(),
-                    };
-
-                    let (info, state) = arena.get_car_info_and_state(car_idx);
-
-                    self.state.players.push(flat::PlayerInfo {
-                        physics: flat::Physics {
-                            location: state.pos.into(),
-                            velocity: state.vel.into(),
-                            rotation: state.rot_mat.into_that(),
-                            angular_velocity: state.ang_vel.into(),
-                        },
-                        score_info: flat::ScoreInfo::default(),
-                        hitbox: info.config.hitbox_size.into_that(),
-                        hitbox_offset: info.config.hitbox_pos_offset.into(),
-                        latest_touch: None,
-                        air_state: state.into_that(),
-                        dodge_timeout: -1.0,
-                        demolished_timeout: -1.0,
-                        is_supersonic: state.is_supersonic,
-                        is_bot,
-                        name,
-                        team: info.team as u32,
-                        boost: state.boost,
-                        player_id: car_idx as i32,
-                        accolades: Vec::new(),
-                        last_input: flat::ControllerState::default(),
-                        has_jumped: false,
-                        has_double_jumped: false,
-                        has_dodged: false,
-                        dodge_elapsed: 0.0,
-                        dodge_dir: flat::Vector2::default(),
-                    });
-                }
+                self.connection
+                    .send_packet(soccar_field_info(&arena))
+                    .await
+                    .expect("Failed to send field info");
 
                 self.arena = Some(arena);
                 self.match_config = Some(match_config);
@@ -323,10 +221,11 @@ impl GameState {
                     return ControlFlow::Continue(());
                 };
 
-                arena.set_car_controls(
-                    input.player_index as usize,
-                    input.controller_state.into_that(),
-                );
+                let index = input.player_index as usize;
+                if index >= arena.num_cars() {
+                    return ControlFlow::Continue(());
+                }
+                arena.set_car_controls(index, car_controls(input.controller_state));
 
                 if self.lockstep {
                     self.num_inputs |= 1 << input.player_index;
@@ -363,6 +262,7 @@ impl GameState {
                 }
 
                 self.arena = None;
+                self.car_observers.clear();
                 self.state.match_info.match_phase = flat::MatchPhase::Ended;
             }
             _ => {}
@@ -403,4 +303,55 @@ impl GameState {
             self.run_realtime().await;
         }
     }
+}
+
+fn create_arena(config: &mut flat::MatchConfiguration, headless: bool) -> Result<Arena, String> {
+    if config.game_mode != flat::GameMode::Soccar {
+        return Err(format!("Unsupported game mode: {:?}", config.game_mode));
+    }
+    if config.player_configurations.len() > u64::BITS as usize {
+        return Err("RLBotSim supports at most 64 players".into());
+    }
+
+    let cars = config
+        .player_configurations
+        .iter_mut()
+        .map(|player| {
+            let flat::PlayerClass::CustomBot(bot) = &mut player.variety else {
+                return Err(format!("Player {} must be a custom bot", player.player_id));
+            };
+            let team = u8::try_from(player.team)
+                .ok()
+                .and_then(|team| Team::try_from(team).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "Invalid team {} for player {}",
+                        player.team, player.player_id
+                    )
+                })?;
+            let body = match &mut bot.loadout {
+                Some(loadout) => {
+                    if loadout.car_id == 0 {
+                        // Core supplies an empty loadout when the bot does not select a car.
+                        loadout.car_id = 23; // Octane
+                    }
+                    car_body_config_for_product_id(loadout.car_id).ok_or_else(|| {
+                        format!(
+                            "Unknown car product ID {} for player {}",
+                            loadout.car_id, player.player_id
+                        )
+                    })?
+                }
+                None => CarBodyConfig::OCTANE,
+            };
+            Ok((team, body))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut arena =
+        Arena::new_with_config(ArenaConfig::new(GameMode::Soccar).with_no_ball_rot(headless));
+    for (team, body) in cars {
+        arena.add_car(team, body);
+    }
+    Ok(arena)
 }

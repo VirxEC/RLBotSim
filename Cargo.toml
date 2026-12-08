@@ -1,13 +1,13 @@
 [workspace]
-members = ["exe"]
-resolver = "3"
-package.license-file = "LICENSE"
-package.edition = "2024"
 package.version = "0.1.0"
-
-[profile.release]
-lto = true
-strip = true
+package.edition = "2024"
+package.license = "MIT"
+resolver = "3"
+members = ["exe"]
 
 [profile.dev]
 opt-level = 1
+
+[profile.release]
+strip = true
+lto = true

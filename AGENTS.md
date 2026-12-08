@@ -1,0 +1,1 @@
+- Use `cargo +nightly fmt` not `cargo fmt`
