@@ -3,7 +3,7 @@
 - Lets RLBotServer use [RocketSim v3](https://github.com/ZealanL/RocketSim/tree/v3-rust) instead of Rocket League!
   - RocketSim v3 is a native Rust implementation of RocketSim that's 10x faster
 - Uses [rlbot_flat](https://github.com/RLBot/rust-interface/tree/master/rlbot_flat) to communicate over TCP with RLBotServer
-- Uses a single-threaded tokio runtime with [async-timer](https://crates.io/crates/async-timer) for high-resolution sleeping on Linux/MacOS
+- Uses a single-threaded tokio runtime with [tokio-hrtime](https://crates.io/crates/tokio-hrtime) for high-resolution timers on Linux, macOS, and Windows
 - Lockstep allows running games as fast as the bots in a match will allow
 - Sends frames to the separate [rocketsim-viewer](https://crates.io/crates/rocketsim_viewer) application in rendered mode
 - Headless games to run matches without rendering them
