@@ -11,13 +11,15 @@ use rlbot_flat::{
 };
 use rocketsim::{
     CarBodyConfig,
-    consts::{TICK_RATE, TICK_TIME, car::jump},
+    consts::{TICK_RATE, TICK_TIME, car::jump, goal},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 use tokio_hrtime::sleep;
+
+const KICKOFF_TICKS: u32 = 2 * TICK_RATE as u32;
 
 struct Backend(Child);
 
@@ -180,6 +182,10 @@ async fn play_match(listener: TcpListener) {
 
     check_countdown(&mut stream).await;
     check_double_jump(&mut stream).await;
+    check_first_touch(&mut stream).await;
+    check_kickoff_timeout(&mut stream).await;
+    check_max_score(&mut stream).await;
+    check_mutators(&mut stream).await;
 
     send(
         &mut stream,
@@ -244,6 +250,240 @@ async fn check_countdown(stream: &mut TcpStream) {
             )
             .await;
         }
+    }
+}
+
+async fn send_input(stream: &mut TcpStream, player_index: u32, throttle: f32) {
+    send(
+        stream,
+        flat::PlayerInput {
+            player_index,
+            controller_state: flat::ControllerState {
+                throttle,
+                ..flat::ControllerState::default()
+            },
+        },
+    )
+    .await;
+}
+
+async fn recv_game_packet(stream: &mut TcpStream) -> flat::GamePacket {
+    let flat::CoreMessage::GamePacket(packet) = recv(stream).await else {
+        panic!("Expected a game packet");
+    };
+    *packet
+}
+
+async fn start_instant_match(
+    stream: &mut TcpStream,
+    mutators: Option<Box<flat::MutatorSettings>>,
+) -> flat::GamePacket {
+    send(
+        stream,
+        flat::MatchConfiguration {
+            game_mode: flat::GameMode::Soccar,
+            player_configurations: vec![bot(108, 0, 29)],
+            instant_start: true,
+            mutators,
+            ..flat::MatchConfiguration::default()
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(stream).await,
+        flat::CoreMessage::FieldInfo(_)
+    ));
+    send(stream, flat::StartCommand::default()).await;
+    recv_game_packet(stream).await
+}
+
+async fn check_first_touch(stream: &mut TcpStream) {
+    let initial = start_instant_match(stream, None).await;
+    assert_eq!(initial.match_info.match_phase, flat::MatchPhase::Kickoff);
+
+    let car = initial.players[0].physics.location;
+    send(
+        stream,
+        flat::DesiredGameState {
+            ball_states: vec![flat::DesiredBallState {
+                physics: Box::new(flat::DesiredPhysics {
+                    location: Some(Box::new(flat::Vector3Partial {
+                        x: Some(car.x.into()),
+                        y: Some(car.y.into()),
+                        z: Some((car.z + 100.0).into()),
+                    })),
+                    ..flat::DesiredPhysics::default()
+                }),
+            }],
+            ..flat::DesiredGameState::default()
+        },
+    )
+    .await;
+
+    for frame in 2..=KICKOFF_TICKS {
+        send_input(stream, 0, 0.0).await;
+        let packet = recv_game_packet(stream).await;
+        assert_eq!(packet.match_info.frame_num, frame);
+        if packet.match_info.match_phase == flat::MatchPhase::Active {
+            assert!(frame < KICKOFF_TICKS, "first touch must beat the timeout");
+            assert!(packet.players[0].latest_touch.is_some(), "frame {frame}");
+            return;
+        }
+    }
+    panic!("First touch did not end the kickoff");
+}
+
+async fn check_kickoff_timeout(stream: &mut TcpStream) {
+    let initial = start_instant_match(stream, None).await;
+    assert_eq!(initial.match_info.frame_num, 1);
+    assert_eq!(initial.match_info.match_phase, flat::MatchPhase::Kickoff);
+
+    for frame in 2..=KICKOFF_TICKS {
+        send_input(stream, 0, 0.0).await;
+        let packet = recv_game_packet(stream).await;
+        assert_eq!(packet.match_info.frame_num, frame);
+        let expected = if frame < KICKOFF_TICKS {
+            flat::MatchPhase::Kickoff
+        } else {
+            flat::MatchPhase::Active
+        };
+        assert_eq!(packet.match_info.match_phase, expected, "frame {frame}");
+    }
+}
+
+async fn score_blue(stream: &mut TcpStream) -> flat::GamePacket {
+    send(
+        stream,
+        flat::DesiredGameState {
+            ball_states: vec![flat::DesiredBallState {
+                physics: Box::new(flat::DesiredPhysics {
+                    location: Some(Box::new(flat::Vector3Partial {
+                        x: Some(0.0.into()),
+                        y: Some((goal::SOCCAR_GOAL_SCORE_BASE_THRESHOLD_Y + 200.0).into()),
+                        z: Some(300.0.into()),
+                    })),
+                    ..flat::DesiredPhysics::default()
+                }),
+            }],
+            ..flat::DesiredGameState::default()
+        },
+    )
+    .await;
+
+    send_input(stream, 0, 0.0).await;
+    recv_game_packet(stream).await
+}
+
+async fn check_max_score(stream: &mut TcpStream) {
+    for (max_score, limit) in [
+        (flat::MaxScoreMutator::OneGoal, 1),
+        (flat::MaxScoreMutator::ThreeGoals, 3),
+    ] {
+        let settings = flat::MutatorSettings {
+            max_score,
+            ..flat::MutatorSettings::default()
+        };
+        let initial = start_instant_match(stream, Some(Box::new(settings))).await;
+        assert_eq!(initial.match_info.match_phase, flat::MatchPhase::Kickoff);
+        for score in 1..=limit {
+            let packet = score_blue(stream).await;
+            assert_eq!(
+                packet.match_info.frame_num,
+                initial.match_info.frame_num + score
+            );
+            assert_eq!(packet.teams[0].score, score);
+            assert_eq!(packet.teams[1].score, 0);
+            let expected = if score == limit {
+                flat::MatchPhase::Ended
+            } else {
+                flat::MatchPhase::Kickoff
+            };
+            assert_eq!(packet.match_info.match_phase, expected);
+        }
+
+        send_input(stream, 0, 0.0).await;
+        assert_no_packet(stream).await;
+    }
+}
+
+async fn check_mutators(stream: &mut TcpStream) {
+    let mutators = flat::MutatorSettings {
+        game_speed: flat::GameSpeedMutator::SloMo,
+        gravity: flat::GravityMutator::Low,
+        ball_size: flat::BallSizeMutator::Large,
+        ball_max_speed: flat::BallMaxSpeedMutator::Slow,
+        boost_amount: flat::BoostAmountMutator::NoBoost,
+        ..flat::MutatorSettings::default()
+    };
+    let initial = start_instant_match(stream, Some(Box::new(mutators))).await;
+    assert_eq!(initial.match_info.world_gravity_z, -325.0);
+    assert_eq!(initial.match_info.game_speed, 0.65);
+    assert_eq!(initial.players[0].boost, 0.0);
+    assert!(
+        initial
+            .boost_pads
+            .iter()
+            .all(|pad| !pad.is_active && pad.timer == 0.0)
+    );
+    let flat::CollisionShape::SphereShape(shape) = &initial.balls[0].shape else {
+        panic!("Expected a sphere");
+    };
+    let stock_radius = rocketsim::consts::ball::get_radius(rocketsim::GameMode::Soccar);
+    assert!((shape.diameter - 3.0 * stock_radius).abs() < 0.01);
+    let kickoff_height = rocketsim::consts::ball::REST_Z + 0.5 * stock_radius;
+    assert!((initial.balls[0].physics.location.z - kickoff_height).abs() < 1.0);
+
+    send(
+        stream,
+        flat::DesiredGameState {
+            ball_states: vec![flat::DesiredBallState {
+                physics: Box::new(flat::DesiredPhysics {
+                    velocity: Some(Box::new(flat::Vector3Partial {
+                        x: Some(4000.0.into()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }),
+            }],
+            car_states: vec![flat::DesiredCarState {
+                boost_amount: Some(100.0.into()),
+                ..Default::default()
+            }],
+            match_info: Some(Box::new(flat::DesiredMatchInfo {
+                world_gravity_z: Some((-900.0).into()),
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    send_input(stream, 0, 0.0).await;
+    let next = recv_game_packet(stream).await;
+    assert_eq!(next.match_info.world_gravity_z, -900.0);
+    assert!((next.balls[0].physics.velocity.x - 1500.0).abs() < 5.0);
+    assert_eq!(next.players[0].boost, 0.0);
+
+    send(
+        stream,
+        flat::DesiredGameState {
+            match_info: Some(Box::new(flat::DesiredMatchInfo {
+                world_gravity_z: Some(0.0.into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    send_input(stream, 0, 0.0).await;
+    assert_eq!(
+        recv_game_packet(stream).await.match_info.world_gravity_z,
+        -325.0
+    );
+}
+
+async fn assert_no_packet(stream: &mut TcpStream) {
+    tokio::select! {
+        _ = recv(stream) => panic!("The ended match must not send another packet"),
+        () = sleep(Duration::from_millis(100)) => {}
     }
 }
 
@@ -317,6 +557,6 @@ async fn soccar_lockstep_over_tcp() {
     };
     tokio::select! {
         () = exchange => {},
-        _ = sleep(Duration::from_secs(5)) => panic!("Soccar smoke test timed out"),
+        _ = sleep(Duration::from_secs(10)) => panic!("Soccar smoke test timed out"),
     }
 }

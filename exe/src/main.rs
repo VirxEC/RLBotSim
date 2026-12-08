@@ -19,6 +19,7 @@ mod hud;
 mod loadout;
 mod lockstep_speed;
 mod match_clock;
+mod mutators;
 mod playback;
 mod rendering;
 mod state_setting;

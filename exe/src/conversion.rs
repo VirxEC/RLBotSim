@@ -9,7 +9,7 @@ use rocketsim::{
     rlbot::v5::CarObserver,
 };
 
-use crate::match_clock::MatchClock;
+use crate::{match_clock::MatchClock, mutators};
 
 pub fn car_controls(input: flat::ControllerState) -> CarControls {
     CarControls {
@@ -51,7 +51,7 @@ pub fn ball_info(arena: &Arena) -> flat::BallInfo {
     flat::BallInfo {
         physics: ball_physics(arena.get_ball_state().phys),
         shape: flat::CollisionShape::SphereShape(Box::new(flat::SphereShape {
-            diameter: 2.0 * ball::get_radius(arena.game_mode()),
+            diameter: 2.0 * arena.mutator_config().ball_radius,
         })),
         charge_level: -1,
         target_speed: 0.0,
@@ -82,9 +82,16 @@ fn boost_pad_state_from(
 }
 
 pub fn boost_pad_state(arena: &Arena, index: usize) -> flat::BoostPadState {
+    let mutators = arena.mutator_config();
+    if !mutators.boost_pads_enabled {
+        return flat::BoostPadState {
+            is_active: false,
+            timer: 0.0,
+        };
+    }
     let state = arena.get_boost_pad_state(index);
     let is_big = arena.get_boost_pad_config(index).is_big;
-    boost_pad_state_from(&state, is_big, arena.mutator_config())
+    boost_pad_state_from(&state, is_big, mutators)
 }
 
 fn goal_info(team: Team) -> flat::GoalInfo {
@@ -158,6 +165,12 @@ impl PlayerObserver {
 
 pub fn reset_kickoff(arena: &mut Arena, observers: &mut [PlayerObserver]) {
     arena.reset_to_random_kickoff(None);
+    let stock_radius = ball::get_radius(arena.game_mode());
+    let radius = arena.mutator_config().ball_radius;
+    if radius != stock_radius {
+        // RocketSim resets to the stock height. Keep its clearance above the floor.
+        arena.edit_ball_state(|state| state.pos.z += radius - stock_radius);
+    }
     observers.fill(PlayerObserver::default());
 }
 
@@ -182,7 +195,14 @@ fn refresh_player(
         }
         result => result?,
     };
-    if observer.use_physics_boost && !state.is_demoed {
+    let mutators = arena.mutator_config();
+    // CarObserver models stock boost drain and does not count passive recharge.
+    if !state.is_demoed
+        && (observer.use_physics_boost
+            || !mutators.boost_pads_enabled
+            || mutators.recharge_boost_enabled
+            || mutators.boost_used_per_second == 0.0)
+    {
         next.boost = state.boost;
     }
     next.score_info = player.score_info;
@@ -258,14 +278,26 @@ impl GamePacketExt for flat::GamePacket {
             observer.update(arena.get_car_state(index), arena.mutator_config());
         }
 
+        if clock.advance_kickoff(self.match_info.match_phase) {
+            self.match_info.match_phase = flat::MatchPhase::Active;
+        }
+
         let goal_scored = arena.is_ball_scored();
+        let mut score_limit_reached = false;
         if goal_scored {
             let team = Team::from_team_y(arena.get_ball_state().pos.y).opposite();
-            self.teams[team as usize].score += 1;
+            let score = &mut self.teams[team as usize].score;
+            *score += 1;
+            score_limit_reached = match_config
+                .mutators
+                .as_deref()
+                .and_then(|settings| mutators::max_score(settings.max_score))
+                .is_some_and(|limit| *score >= limit);
         }
 
         // Include any goal on the last tick before deciding the regulation result.
-        let match_ended = (self.match_info.is_overtime && goal_scored)
+        let match_ended = score_limit_reached
+            || (self.match_info.is_overtime && goal_scored)
             || (regulation_ended && self.teams[0].score != self.teams[1].score);
         if match_ended {
             self.match_info.match_phase = flat::MatchPhase::Ended;
@@ -275,6 +307,7 @@ impl GamePacketExt for flat::GamePacket {
                 clock.start_overtime();
             }
             reset_kickoff(arena, observers);
+            clock.reset_kickoff();
             self.match_info.match_phase = if match_config.instant_start {
                 flat::MatchPhase::Kickoff
             } else {

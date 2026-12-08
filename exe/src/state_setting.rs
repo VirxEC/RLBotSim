@@ -5,7 +5,7 @@
 //! Game speed belongs to playback and is not handled here.
 
 use rlbot_flat::flat;
-use rocketsim::{Arena, PhysState, Vec3A, consts::GRAVITY_Z};
+use rocketsim::{Arena, PhysState, Vec3A};
 
 use crate::conversion::{rotation_from_rlbot, rotation_to_rlbot};
 
@@ -16,6 +16,7 @@ const FAR_TELEPORT_DISTANCE_SQUARED: f32 = 500.0 * 500.0;
 pub fn apply(
     arena: &mut Arena,
     desired: &flat::DesiredGameState,
+    match_gravity_z: f32,
     mut on_boost_set: impl FnMut(usize),
 ) {
     let mut far_teleport = false;
@@ -32,7 +33,8 @@ pub fn apply(
 
     for (index, car) in desired.car_states.iter().take(arena.num_cars()).enumerate() {
         if let Some(boost) = finite(car.boost_amount.as_ref()) {
-            arena.set_car_boost(index, boost);
+            let capacity = arena.mutator_config().car_max_boost_amount;
+            arena.set_car_boost(index, boost.min(capacity));
             on_boost_set(index);
         }
         let before = arena.get_car_state(index).phys;
@@ -53,7 +55,7 @@ pub fn apply(
         arena.clear_persistent_manifolds();
     }
     if let Some(match_info) = desired.match_info.as_deref() {
-        apply_gravity(arena, match_info);
+        apply_gravity(arena, match_info, match_gravity_z);
     }
 }
 
@@ -82,13 +84,13 @@ fn updated_physics(before: PhysState, desired: &flat::DesiredPhysics) -> Option<
     (after != before).then_some(after)
 }
 
-fn apply_gravity(arena: &mut Arena, desired: &flat::DesiredMatchInfo) {
+fn apply_gravity(arena: &mut Arena, desired: &flat::DesiredMatchInfo, match_gravity_z: f32) {
     let Some(value) = finite(desired.world_gravity_z.as_ref()) else {
         return;
     };
 
-    // RLBot uses 0 to restore the default gravity.
-    let gravity_z = if value == 0.0 { GRAVITY_Z } else { value };
+    // Zero restores the gravity from the match configuration.
+    let gravity_z = if value == 0.0 { match_gravity_z } else { value };
     let mut mutators = *arena.mutator_config();
     if mutators.gravity.z == gravity_z {
         return;

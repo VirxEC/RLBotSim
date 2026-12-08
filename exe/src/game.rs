@@ -23,6 +23,7 @@ use crate::{
     loadout,
     lockstep_speed::LockstepSpeedTracker,
     match_clock::{MatchClock, TICKS_PER_SECOND},
+    mutators,
     playback::Playback,
     rendering::RenderGroups,
     state_setting,
@@ -234,26 +235,29 @@ impl GameState {
                     team.score = 0;
                 }
 
-                let match_length = match_config
-                    .mutators
-                    .as_ref()
-                    .map_or(flat::MatchLengthMutator::FiveMinutes, |m| m.match_length);
+                let settings = match_config.mutators.as_deref();
+                let match_length =
+                    settings.map_or(flat::MatchLengthMutator::FiveMinutes, |m| m.match_length);
+                let game_speed = settings.map_or(1.0, |m| mutators::game_speed(m.game_speed));
 
                 self.num_inputs = 0;
                 self.countdown_start = None;
                 self.clock = MatchClock::new(match_length);
                 self.playback = Playback::new(self.lockstep);
+                if game_speed != 1.0 {
+                    self.playback.set_game_speed(game_speed);
+                }
 
                 self.state.match_info.seconds_elapsed = 0.0;
                 self.state.match_info.frame_num = 0;
-                self.state.match_info.game_speed = 1.0;
+                self.state.match_info.game_speed = game_speed;
                 self.state.match_info.is_unlimited_time =
                     match_length == flat::MatchLengthMutator::Unlimited;
                 self.state.match_info.game_time_remaining = self.clock.seconds();
                 self.state.match_info.is_overtime = false;
                 self.state.match_info.last_spectated = u32::MAX;
                 self.state.match_info.match_phase = flat::MatchPhase::Paused;
-                self.state.match_info.world_gravity_z = GRAVITY_Z;
+                self.state.match_info.world_gravity_z = arena.mutator_config().gravity.z;
 
                 self.lockstep_speed.reset();
 
@@ -290,7 +294,11 @@ impl GameState {
             }
             flat::InterfaceMessage::DesiredGameState(desired) => {
                 if let (Some(arena), Some(config)) = (&mut self.arena, &self.match_config) {
-                    state_setting::apply(arena, &desired, |index| {
+                    let match_gravity_z = config
+                        .mutators
+                        .as_deref()
+                        .map_or(GRAVITY_Z, |m| mutators::gravity_z(m.gravity));
+                    state_setting::apply(arena, &desired, match_gravity_z, |index| {
                         self.car_observers[index].boost_was_set()
                     });
                     self.state
@@ -357,6 +365,7 @@ impl GameState {
                 };
 
                 self.playback.clear_pause();
+                self.clock.reset_kickoff();
                 self.state.match_info.match_phase = if match_config.instant_start {
                     flat::MatchPhase::Kickoff
                 } else {
@@ -521,7 +530,13 @@ fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> 
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let mut arena = Arena::new_with_config(ArenaConfig::new(GameMode::Soccar));
+    let physics = config
+        .mutators
+        .as_deref()
+        .map(mutators::soccar)
+        .unwrap_or_default();
+    let mut arena =
+        Arena::new_with_config(ArenaConfig::new(GameMode::Soccar).with_mutators(physics));
     for (team, body) in cars {
         arena.add_car(team, body);
     }

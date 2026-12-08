@@ -32,11 +32,27 @@ The backend supports Soccar matches with custom bots. It uses Octane when a
 bot does not specify a car. If a bot specifies an unknown car product ID, the
 backend logs the player ID and does not start the match.
 
+### Soccar rules and mutators
+
+Kickoff ends on the first ball touch or after two simulated seconds. The
+match clock starts once play is active. A team wins immediately when it
+reaches `max_score`. An unlimited score leaves the match clock in control.
+
+`MatchConfiguration` supports world gravity, ball size and maximum speed,
+boost amount and strength, standard demolition modes, demo respawn time, and
+`SloMo` (`0.65x`). `NoBoost` disables boost pads and sets the tank to zero.
+`Reverse` gravity inverts standard gravity.
+
+The simulator does not apply `TimeWarp`, ball type, ball weight, ball
+bounciness, ball-only gravity, ball-contact demolitions, or goal-reset
+mutators. Multi-ball and series settings are not supported.
+
 ### Bot commands
 
 `DesiredGameState` can change ball and car position, rotation, linear and
 angular velocity, car boost, gravity, and game speed. Unset components keep
-their values. A gravity value of `0` restores standard gravity. Game speed
+their values. A gravity value of `0` restores the match's configured gravity.
+Game speed
 accepts finite positive values and uses a range of `0.05x` to `4x`. Lockstep
 still waits for bot input. Rocket League console commands are not supported.
 
@@ -61,14 +77,13 @@ viewer settings to turn the tags on or off.
 
 The viewer shows both team scores, the match clock, and the kickoff countdown.
 If the debug overlay is hidden, press `F3` to show it.
-The match clock starts when a car touches the ball after kickoff. It counts up
-in overtime and in unlimited matches.
+The match clock counts up in overtime and in matches with unlimited time.
 
 Use **Slower** and **Faster** to step through `0.25x`, `0.5x`, `1x`, `2x`,
 `4x`, and uncapped speed. Use **Real-time (1x)** or **Max (uncapped)** to go
 directly to either speed. At uncapped speed, the simulator waits for input
-from all bots before each tick. `--lockstep` starts uncapped and waits for
-input from all bots at every speed.
+from all bots before each tick. `--lockstep` also waits for input from all
+bots at capped speeds. A `SloMo` match starts capped at its configured speed.
 Use **Pause / Resume** to stop or resume the simulation. The match clock and
 kickoff countdown stop while the match is paused.
 If the buttons are hidden, enable **Action buttons** in the viewer settings.
