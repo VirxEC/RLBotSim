@@ -4,9 +4,7 @@ use async_timer::Interval;
 use rlbot_flat::flat;
 use rlbot_rocketsim::{body::car_body_config_for_product_id, to_rlbot::ArenaExt as _};
 use rocketsim::{
-    Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team,
-    consts::{GRAVITY_Z, TICK_TIME},
-    rlbot::v5::CarObserver,
+    Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team, consts::GRAVITY_Z,
 };
 use rocketsim_vis::ArenaVisExt as _;
 use tokio::select;
@@ -15,21 +13,24 @@ use crate::{
     CliArgs,
     connection::{RLBotConnection, connect_rlbot},
     conversion::{
-        GamePacketExt, ball_info, boost_pad_state, car_controls, reset_kickoff, soccar_field_info,
+        GamePacketExt, PlayerObserver, ball_info, boost_pad_state, car_controls, reset_kickoff,
+        soccar_field_info,
     },
+    hud::{HudState, MatchHud},
     lockstep_speed::LockstepSpeedTracker,
+    match_clock::{MatchClock, TICKS_PER_SECOND},
 };
 
 pub struct GameState {
     connection: RLBotConnection,
     arena: Option<Arena>,
-    car_observers: Vec<CarObserver>,
+    car_observers: Vec<PlayerObserver>,
     match_config: Option<Box<flat::MatchConfiguration>>,
     headless: bool,
     lockstep: bool,
     countdown_start: Option<u32>,
-    /// length of the match in physics ticks
-    match_length: u32,
+    clock: MatchClock,
+    hud: Option<MatchHud>,
     /// One bit for each player who sent input since the last tick.
     num_inputs: u64,
     state: flat::GamePacket,
@@ -37,9 +38,8 @@ pub struct GameState {
 }
 
 impl GameState {
-    const TPS: u8 = 120;
-    const DT: f64 = 1.0 / Self::TPS as f64;
-    const NUM_COUNTDOWN_TICKS: u32 = 3 * Self::TPS as u32;
+    const DT: f64 = 1.0 / TICKS_PER_SECOND as f64;
+    const NUM_COUNTDOWN_TICKS: u32 = 3 * TICKS_PER_SECOND as u32;
 
     pub async fn new(args: CliArgs) -> Self {
         let connection = connect_rlbot(args.rlbot_port).await;
@@ -53,7 +53,8 @@ impl GameState {
             lockstep: args.lockstep,
             countdown_start: None,
             num_inputs: 0,
-            match_length: 0,
+            clock: MatchClock::default(),
+            hud: None,
             state: flat::GamePacket {
                 teams: vec![
                     flat::TeamInfo {
@@ -95,32 +96,14 @@ impl GameState {
             return;
         }
 
-        if let Some(countdown_start) = self.countdown_start {
-            let countdown_elapsed = self.state.match_info.frame_num - countdown_start;
-            if countdown_elapsed >= Self::NUM_COUNTDOWN_TICKS {
-                println!("Go!");
-                self.countdown_start = None;
-                self.state.match_info.match_phase = flat::MatchPhase::Kickoff;
-            } else if countdown_elapsed.is_multiple_of(u32::from(Self::TPS)) {
-                let time_remaining =
-                    (Self::NUM_COUNTDOWN_TICKS - countdown_elapsed) / u32::from(Self::TPS);
-                println!("{time_remaining}...");
-            }
-        }
-
         if self.state.match_info.match_phase == flat::MatchPhase::Countdown {
-            if self.countdown_start.is_none() {
-                println!("Kickoff in 3...");
-                self.countdown_start = Some(self.state.match_info.frame_num);
-            }
-
             for idx in 0..arena.num_cars() {
                 arena.set_car_controls(idx, CarControls::DEFAULT);
             }
         }
 
         if self.lockstep
-            && let Some(speed) = self.lockstep_speed.on_step(Self::TPS)
+            && let Some(speed) = self.lockstep_speed.on_step(TICKS_PER_SECOND)
         {
             println!("Current speed: {speed:.1}x");
         }
@@ -130,14 +113,59 @@ impl GameState {
             .step(
                 arena,
                 match_config,
-                self.match_length,
+                &mut self.clock,
                 &mut self.car_observers,
             )
             .expect("Failed to convert simulated players");
+        self.update_countdown();
+        self.update_hud();
         self.connection
             .send_packet(self.state.clone())
             .await
             .expect("Failed to send game state");
+    }
+
+    fn countdown_ticks_left(&self) -> Option<u32> {
+        self.countdown_start.map(|start| {
+            Self::NUM_COUNTDOWN_TICKS.saturating_sub(self.state.match_info.frame_num - start)
+        })
+    }
+
+    fn update_countdown(&mut self) {
+        if self.state.match_info.match_phase != flat::MatchPhase::Countdown {
+            self.countdown_start = None;
+            return;
+        }
+
+        match self.countdown_ticks_left() {
+            None => self.countdown_start = Some(self.state.match_info.frame_num),
+            Some(0) => {
+                self.countdown_start = None;
+                self.state.match_info.match_phase = flat::MatchPhase::Kickoff;
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn update_hud(&mut self) {
+        if self.hud.is_none() {
+            return;
+        }
+        let state = HudState {
+            blue: self.state.teams[0].score,
+            orange: self.state.teams[1].score,
+            seconds: self.clock.display_seconds(),
+            overtime: self.state.match_info.is_overtime,
+            countdown: self
+                .countdown_ticks_left()
+                .map(|ticks| ticks.div_ceil(u32::from(TICKS_PER_SECOND))),
+        };
+        if let Some(hud) = &mut self.hud
+            && let Err(error) = hud.update(state)
+        {
+            eprintln!("Cannot update the match HUD: {error}");
+            self.hud = None;
+        }
     }
 
     pub async fn handle_interface_msg(&mut self, msg: flat::InterfaceMessage) -> ControlFlow<()> {
@@ -163,24 +191,14 @@ impl GameState {
 
                 self.num_inputs = 0;
                 self.countdown_start = None;
-                self.match_length = match match_length {
-                    flat::MatchLengthMutator::FiveMinutes => 5 * 60 * u32::from(Self::TPS),
-                    flat::MatchLengthMutator::TenMinutes => 10 * 60 * u32::from(Self::TPS),
-                    flat::MatchLengthMutator::TwentyMinutes => 20 * 60 * u32::from(Self::TPS),
-                    flat::MatchLengthMutator::Unlimited => 0,
-                };
+                self.clock = MatchClock::new(match_length);
 
                 self.state.match_info.seconds_elapsed = 0.0;
                 self.state.match_info.frame_num = 0;
                 self.state.match_info.game_speed = 1.0;
                 self.state.match_info.is_unlimited_time =
                     match_length == flat::MatchLengthMutator::Unlimited;
-                self.state.match_info.game_time_remaining =
-                    if self.state.match_info.is_unlimited_time {
-                        0.0
-                    } else {
-                        self.match_length as f32 * TICK_TIME
-                    };
+                self.state.match_info.game_time_remaining = self.clock.seconds();
                 self.state.match_info.is_overtime = false;
                 self.state.match_info.last_spectated = u32::MAX;
                 self.state.match_info.match_phase = flat::MatchPhase::Paused;
@@ -189,16 +207,19 @@ impl GameState {
                 self.lockstep_speed.reset();
 
                 self.car_observers
-                    .resize(arena.num_cars(), CarObserver::new());
+                    .resize(arena.num_cars(), PlayerObserver::default());
                 reset_kickoff(&mut arena, &mut self.car_observers);
 
                 // Release the previous arena's viewer attachment before attaching again.
+                self.hud = None;
                 self.arena = None;
                 if !self.headless
                     && let Err(error) = arena.try_set_vis_enabled(true)
                 {
                     eprintln!("Cannot attach the RocketSim viewer: {error}");
                 }
+                self.hud = arena.debug_renderer().map(MatchHud::new);
+                self.update_hud();
 
                 self.state.boost_pads = (0..arena.num_boost_pads())
                     .map(|index| boost_pad_state(&arena, index))
@@ -248,6 +269,8 @@ impl GameState {
                 } else {
                     flat::MatchPhase::Countdown
                 };
+                self.update_countdown();
+                self.update_hud();
 
                 if self.lockstep {
                     self.lockstep_speed.reset();
@@ -261,6 +284,7 @@ impl GameState {
                     return ControlFlow::Break(());
                 }
 
+                self.hud = None;
                 self.arena = None;
                 self.car_observers.clear();
                 self.state.match_info.match_phase = flat::MatchPhase::Ended;

@@ -39,6 +39,11 @@ to `rocketsim-viewer` at `127.0.0.1:39201`. If the viewer is missing or does
 not start, the backend continues without rendering. The match does not stop.
 `--headless` skips the viewer attach.
 
+The viewer shows both team scores, the match clock, and the kickoff countdown.
+If the debug overlay is hidden, press `F3` to show it.
+The match clock starts when a car touches the ball after kickoff. It counts up
+in overtime and in unlimited matches.
+
 The viewer needs a desktop display and OpenGL 3.3 support. The launcher uses
 the path in `ROCKETSIM_VIEWER` when the variable is set. Otherwise it looks
 for `rocketsim-viewer` beside the backend executable and then on `PATH`.
@@ -81,12 +86,12 @@ rocketsim-viewer
 
 ## Tests
 
-Run `cargo test --locked` for the unit tests. If `collision_meshes/` contains
-the Soccar meshes, run the TCP integration test:
+Run `cargo test --locked` for the tests that do not need collision meshes.
+If `collision_meshes/` contains the Soccar meshes, run all tests:
 
 ```sh
-cargo test --locked --test soccar_lockstep -- --ignored
+cargo test --locked -- --include-ignored
 ```
 
-The integration test starts the backend and sends packets from a test TCP
+The TCP integration test starts the backend and sends packets from a test
 server. It does not need Core or the viewer.

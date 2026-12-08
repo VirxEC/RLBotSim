@@ -15,7 +15,9 @@ use crate::game::GameState;
 mod connection;
 mod conversion;
 mod game;
+mod hud;
 mod lockstep_speed;
+mod match_clock;
 
 /// The default port that we can use to talk to RLBot
 const RLBOT_PORT: u16 = 23233;

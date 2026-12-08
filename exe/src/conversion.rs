@@ -4,10 +4,12 @@ use rlbot_rocketsim::{
     to_rlbot::{ToRlbotError, car_to_player_info, car_to_player_info_with_observation},
 };
 use rocketsim::{
-    Arena, ArenaEvent, CarControls, PhysState, Team, Vec3A,
-    consts::{TICK_TIME, ball, goal},
+    Arena, ArenaEvent, CarControls, CarState, MutatorConfig, PhysState, Team, Vec3A,
+    consts::{TICK_TIME, ball, goal, quantize::POS_SCALE},
     rlbot::v5::CarObserver,
 };
+
+use crate::match_clock::MatchClock;
 
 pub fn car_controls(input: flat::ControllerState) -> CarControls {
     CarControls {
@@ -86,16 +88,44 @@ pub fn soccar_field_info(arena: &Arena) -> flat::FieldInfo {
     }
 }
 
-pub fn reset_kickoff(arena: &mut Arena, observers: &mut [CarObserver]) {
+#[derive(Clone, Copy, Default)]
+pub struct PlayerObserver {
+    car: CarObserver,
+    double_jump_age: Option<u8>,
+}
+
+impl PlayerObserver {
+    fn update(&mut self, state: &CarState, mutators: &MutatorConfig) {
+        self.car.update(state, mutators);
+        self.double_jump_age = if state.has_double_jumped && !state.is_demoed {
+            Some(self.double_jump_age.map_or(0, |age| age.saturating_add(1)))
+        } else {
+            None
+        };
+    }
+
+    fn conversion_history(&self) -> CarConversionHistory {
+        const DOUBLE_JUMP_AIR_STATE_TICKS: u8 = 13;
+        CarConversionHistory {
+            double_jump_active: self
+                .double_jump_age
+                .is_some_and(|age| age < DOUBLE_JUMP_AIR_STATE_TICKS),
+            // RocketSim starts air_time_since_jump after the hold ends. Do not add the hold again.
+            ..CarConversionHistory::default()
+        }
+    }
+}
+
+pub fn reset_kickoff(arena: &mut Arena, observers: &mut [PlayerObserver]) {
     arena.reset_to_random_kickoff(None);
-    observers.fill(CarObserver::new());
+    observers.fill(PlayerObserver::default());
 }
 
 fn refresh_player(
     player: &mut flat::PlayerInfo,
     arena: &Arena,
     config: &flat::PlayerConfiguration,
-    observer: &CarObserver,
+    observer: &PlayerObserver,
     index: usize,
 ) -> Result<(), ToRlbotError> {
     let (info, state) = arena.get_car_info_and_state(index);
@@ -103,8 +133,8 @@ fn refresh_player(
         info,
         state,
         config,
-        CarConversionHistory::default(),
-        observer.read(),
+        observer.conversion_history(),
+        observer.car.read(),
     ) {
         // Keep the old pose marked as demolished until the new body spawns.
         Err(ToRlbotError::RespawnPhysicsUnavailable { .. }) => {
@@ -124,8 +154,8 @@ pub trait GamePacketExt {
         &mut self,
         arena: &mut Arena,
         match_config: &flat::MatchConfiguration,
-        match_length: u32,
-        observers: &mut [CarObserver],
+        clock: &mut MatchClock,
+        observers: &mut [PlayerObserver],
     ) -> Result<(), ToRlbotError>;
 }
 
@@ -134,9 +164,11 @@ impl GamePacketExt for flat::GamePacket {
         &mut self,
         arena: &mut Arena,
         match_config: &flat::MatchConfiguration,
-        match_length: u32,
-        observers: &mut [CarObserver],
+        clock: &mut MatchClock,
+        observers: &mut [PlayerObserver],
     ) -> Result<(), ToRlbotError> {
+        let regulation_ended = clock.advance(self.match_info.match_phase);
+        let ball_pos = arena.get_ball_state().pos;
         let events = arena.step_tick();
 
         self.match_info.frame_num += 1;
@@ -145,13 +177,16 @@ impl GamePacketExt for flat::GamePacket {
         for event in events {
             match event {
                 ArenaEvent::CarHitBall(info) => {
-                    let player = &mut self.players[info.car_idx];
-                    player.latest_touch = Some(Box::new(flat::Touch {
-                        ball_index: 0,
-                        location: info.contact_point.into(),
-                        normal: info.extra_hit_vel.into(),
-                        game_seconds: self.match_info.seconds_elapsed,
-                    }));
+                    // RocketSim snaps the ball's position before contact detection.
+                    let center = (ball_pos * POS_SCALE + 0.5).floor() * POS_SCALE.recip();
+                    if let Some(normal) = (center - info.contact_point).try_normalize() {
+                        self.players[info.car_idx].latest_touch = Some(Box::new(flat::Touch {
+                            ball_index: 0,
+                            location: info.contact_point.into(),
+                            normal: normal.into(),
+                            game_seconds: self.match_info.seconds_elapsed,
+                        }));
+                    }
 
                     if self.match_info.match_phase == flat::MatchPhase::Kickoff {
                         self.match_info.match_phase = flat::MatchPhase::Active;
@@ -173,70 +208,30 @@ impl GamePacketExt for flat::GamePacket {
             observer.update(arena.get_car_state(index), arena.mutator_config());
         }
 
-        if match_length == 0 {
-            // unlimited length match, count up
-            self.match_info.game_time_remaining = self.match_info.seconds_elapsed;
-        } else if match_length > self.match_info.frame_num {
-            // count down to the end
-            self.match_info.game_time_remaining =
-                (match_length - self.match_info.frame_num) as f32 * TICK_TIME;
-        } else if match_length == self.match_info.frame_num {
-            self.match_info.game_time_remaining = 0.0;
+        let goal_scored = arena.is_ball_scored();
+        if goal_scored {
+            let team = Team::from_team_y(arena.get_ball_state().pos.y).opposite();
+            self.teams[team as usize].score += 1;
+        }
 
-            if self.teams[0].score == self.teams[1].score {
-                // if the score is tied, go into overtime instead of ending the match
-                println!("Overtime!");
+        // Include any goal on the last tick before deciding the regulation result.
+        let match_ended = (self.match_info.is_overtime && goal_scored)
+            || (regulation_ended && self.teams[0].score != self.teams[1].score);
+        if match_ended {
+            self.match_info.match_phase = flat::MatchPhase::Ended;
+        } else if regulation_ended || goal_scored {
+            if regulation_ended {
                 self.match_info.is_overtime = true;
-                reset_kickoff(arena, observers);
-                self.match_info.match_phase = if match_config.instant_start {
-                    flat::MatchPhase::Kickoff
-                } else {
-                    flat::MatchPhase::Countdown
-                };
-            } else {
-                // otherwise, end the match
-                let winning_team = if self.teams[0].score > self.teams[1].score {
-                    Team::Blue
-                } else {
-                    Team::Orange
-                };
-                println!("The match is over! {winning_team:?} won!");
-                self.match_info.match_phase = flat::MatchPhase::Ended;
+                clock.start_overtime();
             }
-        } else {
-            // we're in overtime, count up
-            self.match_info.is_overtime = true;
-            self.match_info.game_time_remaining =
-                (self.match_info.frame_num - match_length) as f32 * TICK_TIME;
-        }
-
-        if arena.is_ball_scored() {
-            let team_scored = usize::from(arena.get_ball_state().pos.y.is_sign_negative());
-            self.teams[team_scored].score += 1;
-
-            let minutes_remaining = (self.match_info.game_time_remaining / 60.0) as u32;
-            let seconds_remaining = (self.match_info.game_time_remaining % 60.0) as u32;
-
-            println!(
-                "{:?} team scored @ {minutes_remaining}:{seconds_remaining:02}! It is now {}:{}",
-                Team::ALL[team_scored],
-                self.teams[0].score,
-                self.teams[1].score
-            );
-
-            if self.match_info.is_overtime {
-                // end the match immediately if we're in overtime
-                println!("That was overtime, and the game is over!");
-                self.match_info.match_phase = flat::MatchPhase::Ended;
+            reset_kickoff(arena, observers);
+            self.match_info.match_phase = if match_config.instant_start {
+                flat::MatchPhase::Kickoff
             } else {
-                reset_kickoff(arena, observers);
-                self.match_info.match_phase = if match_config.instant_start {
-                    flat::MatchPhase::Kickoff
-                } else {
-                    flat::MatchPhase::Countdown
-                };
-            }
+                flat::MatchPhase::Countdown
+            };
         }
+        self.match_info.game_time_remaining = clock.seconds();
 
         self.balls[0].physics = ball_physics(arena.get_ball_state().phys);
 
