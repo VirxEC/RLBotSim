@@ -1,4 +1,4 @@
-//! Map RLBot mutator settings to a RocketSim `MutatorConfig` for Soccar.
+//! Map RLBot mutator settings to a RocketSim `MutatorConfig` for a game mode.
 //!
 //! The values follow the Rocket League game files. Low gravity is 0.5x,
 //! high gravity is 1.75x, and super high gravity is 5x. Ball max speed
@@ -6,9 +6,10 @@
 //! 1.5x, and 2.25x. Boost recharge is 6.66 boost/s after a 2 s delay, or
 //! 16.66 boost/s after a 2 s delay.
 //!
-//! Some settings have no RocketSim equivalent and keep their Soccar
-//! defaults: ball type (shape), ball weight (car-ball bounciness), ball
-//! bounciness (restitution), and the on-ball-contact demolition rules.
+//! Each result starts from the mode's RocketSim defaults. Settings with no
+//! RocketSim equivalent keep those defaults: ball type (shape), ball weight
+//! (car-ball bounciness), ball bounciness (restitution), and the
+//! on-ball-contact demolition rules.
 //!
 //! Sources: <https://rl.source.gs/mutators/> and
 //! <https://wiki.rlbot.org/v5/botmaking/useful-game-values/>.
@@ -27,12 +28,12 @@ const SLOW_MOTION_SPEED: f32 = 0.65;
 /// Time Warp is a local ball effect, not a constant multiplier.
 const TIME_WARP_SPEED: f32 = 1.0;
 
-/// Ball max speed is a scale of the normal 6000 uu/s limit.
+/// Ball max speed is a scale of the mode's default speed limit.
 const BALL_SPEED_SLOW: f32 = 0.25;
 const BALL_SPEED_FAST: f32 = 1.5;
 const BALL_SPEED_SUPER_FAST: f32 = 2.5;
 
-/// Ball size is a scale of the normal 91.25 uu radius.
+/// Ball size is a scale of the mode's default ball radius.
 const BALL_SIZE_SMALL: f32 = 0.75;
 const BALL_SIZE_MEDIUM: f32 = 1.3;
 const BALL_SIZE_LARGE: f32 = 1.5;
@@ -49,24 +50,26 @@ const BOOST_RECHARGE_DELAY: f32 = 2.0;
 const BOOST_RECHARGE_SLOW: f32 = 0.0666 * 100.0;
 const BOOST_RECHARGE_FAST: f32 = 0.1666 * 100.0;
 
-/// Build a Soccar `MutatorConfig` from RLBot mutator settings.
+/// Build a `MutatorConfig` for `mode` from RLBot mutator settings.
 ///
-/// The result starts from `MutatorConfig::new(GameMode::Soccar)`. This
-/// function sets only the fields that have a direct RocketSim equivalent.
+/// The result starts from `MutatorConfig::new(mode)`, so mode defaults stay
+/// in place: Snowday puck mass and radius, Dropshot ball radius and boost
+/// recharge, and the per-mode spawn boost amount. This function sets only
+/// the fields that have a direct RocketSim equivalent.
 #[must_use]
-pub fn soccar(settings: &flat::MutatorSettings) -> MutatorConfig {
-    let mut config = MutatorConfig::new(GameMode::Soccar);
+pub fn for_mode(mode: GameMode, settings: &flat::MutatorSettings) -> MutatorConfig {
+    let mut config = MutatorConfig::new(mode);
 
     config.gravity.z = gravity_z(settings.gravity);
 
     config.ball_max_speed = match settings.ball_max_speed {
-        BallMaxSpeedMutator::Default => consts::ball::MAX_SPEED,
-        BallMaxSpeedMutator::Slow => consts::ball::MAX_SPEED * BALL_SPEED_SLOW,
-        BallMaxSpeedMutator::Fast => consts::ball::MAX_SPEED * BALL_SPEED_FAST,
-        BallMaxSpeedMutator::SuperFast => consts::ball::MAX_SPEED * BALL_SPEED_SUPER_FAST,
+        BallMaxSpeedMutator::Default => config.ball_max_speed,
+        BallMaxSpeedMutator::Slow => config.ball_max_speed * BALL_SPEED_SLOW,
+        BallMaxSpeedMutator::Fast => config.ball_max_speed * BALL_SPEED_FAST,
+        BallMaxSpeedMutator::SuperFast => config.ball_max_speed * BALL_SPEED_SUPER_FAST,
     };
 
-    config.ball_radius = consts::ball::get_radius(GameMode::Soccar)
+    config.ball_radius = consts::ball::get_radius(mode)
         * match settings.ball_size {
             BallSizeMutator::Default => 1.0,
             BallSizeMutator::Small => BALL_SIZE_SMALL,
@@ -163,13 +166,18 @@ pub fn game_speed(setting: GameSpeedMutator) -> f32 {
 
 fn apply_boost_amount(config: &mut MutatorConfig, setting: BoostAmountMutator) {
     match setting {
+        // Keep the mode defaults. Dropshot recharges boost by default, and
+        // Dropshot also spawns with a full tank.
         BoostAmountMutator::NormalBoost => {}
         BoostAmountMutator::UnlimitedBoost => {
-            // A full tank and no drain gives unlimited boost.
+            // A full tank and no drain gives unlimited boost. Disable the
+            // Dropshot recharge so the result does not depend on mode defaults.
             config.boost_used_per_second = 0.0;
             config.car_spawn_boost_amount = config.car_max_boost_amount;
+            config.recharge_boost_enabled = false;
         }
         BoostAmountMutator::SlowRecharge => {
+            // These values override the Dropshot default recharge.
             config.recharge_boost_enabled = true;
             config.recharge_boost_delay = BOOST_RECHARGE_DELAY;
             config.recharge_boost_per_second = BOOST_RECHARGE_SLOW;
@@ -180,12 +188,14 @@ fn apply_boost_amount(config: &mut MutatorConfig, setting: BoostAmountMutator) {
             config.recharge_boost_per_second = BOOST_RECHARGE_FAST;
         }
         BoostAmountMutator::NoBoost => {
-            // Remove the tank, the spawn amount, and both pad sources.
+            // Remove the tank, the spawn amount, both pad sources, and the
+            // Dropshot recharge.
             config.car_max_boost_amount = 0.0;
             config.car_spawn_boost_amount = 0.0;
             config.boost_pad_amount_small = 0.0;
             config.boost_pad_amount_big = 0.0;
             config.boost_pads_enabled = false;
+            config.recharge_boost_enabled = false;
         }
     }
 }

@@ -46,6 +46,10 @@ impl MatchClock {
         self.kickoff_ticks = 0;
     }
 
+    pub const fn kickoff_ticks(&self) -> u16 {
+        self.kickoff_ticks
+    }
+
     pub fn advance_kickoff(&mut self, phase: MatchPhase) -> bool {
         if phase != MatchPhase::Kickoff {
             return false;

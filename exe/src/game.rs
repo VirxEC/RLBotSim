@@ -16,8 +16,8 @@ use crate::{
     CliArgs,
     connection::{RLBotConnection, connect_rlbot},
     conversion::{
-        GamePacketExt, PlayerObserver, ball_info, boost_pad_state, car_controls, reset_kickoff,
-        soccar_field_info,
+        GamePacketExt, PlayerObserver, ball_info, boost_pad_state, car_controls, field_info,
+        reset_kickoff, tile_damage_levels,
     },
     hud::{HudState, MatchHud},
     loadout,
@@ -279,11 +279,12 @@ impl GameState {
                     .map(|index| boost_pad_state(&arena, index))
                     .collect();
                 self.state.balls = vec![ball_info(&arena)];
+                self.state.tiles = tile_damage_levels(&arena);
                 self.state.players = arena
                     .to_rlbot_players(&match_config)
                     .expect("Failed to convert the initial players");
 
-                let field_info = soccar_field_info(&arena);
+                let field_info = field_info(&arena);
                 self.arena = Some(arena);
                 self.configure_viewer();
                 self.connection
@@ -489,9 +490,13 @@ fn viewer_car_names(players: &[flat::PlayerInfo]) -> Vec<(usize, String)> {
 }
 
 fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> {
-    if config.game_mode != flat::GameMode::Soccar {
-        return Err(format!("Unsupported game mode: {:?}", config.game_mode));
-    }
+    let mode = match config.game_mode {
+        flat::GameMode::Soccar => GameMode::Soccar,
+        flat::GameMode::Snowday => GameMode::Snowday,
+        flat::GameMode::Hoops => GameMode::Hoops,
+        flat::GameMode::Dropshot => GameMode::Dropshot,
+        other => return Err(format!("Unsupported game mode: {other:?}")),
+    };
     if config.player_configurations.len() > u64::BITS as usize {
         return Err("RLBotSim supports at most 64 players".into());
     }
@@ -530,13 +535,12 @@ fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> 
         })
         .collect::<Result<Vec<_>, String>>()?;
 
-    let physics = config
-        .mutators
-        .as_deref()
-        .map(mutators::soccar)
-        .unwrap_or_default();
-    let mut arena =
-        Arena::new_with_config(ArenaConfig::new(GameMode::Soccar).with_mutators(physics));
+    let mut arena_config = ArenaConfig::new(mode);
+    if let Some(settings) = config.mutators.as_deref() {
+        arena_config = arena_config.with_mutators(mutators::for_mode(mode, settings));
+    }
+    let mut arena = Arena::try_new_with_config(arena_config)
+        .map_err(|error| format!("Cannot create the {mode:?} arena: {error}"))?;
     for (team, body) in cars {
         arena.add_car(team, body);
     }

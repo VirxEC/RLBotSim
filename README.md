@@ -28,15 +28,25 @@ Options:
 `--rlbot-port` is the RLBotServer Core sim/game port. The backend connects to
 this port. Start Core on the same port before you start the backend.
 
-The backend supports Soccar matches with custom bots. It uses Octane when a
-bot does not specify a car. If a bot specifies an unknown car product ID, the
-backend logs the player ID and does not start the match.
+The backend supports Soccar, Snowday, Hoops, and Dropshot with custom bots.
+It uses Octane when a bot does not specify a car. If a bot specifies an
+unknown car product ID, the backend logs the player ID and does not start
+that match.
 
-### Soccar rules and mutators
+Use `--meshes` to select the RocketSim collision mesh directory. Soccar
+and Snowday use its `soccar/` folder. Hoops needs `hoops/`. Dropshot needs
+`dropshot/`. A match cannot start without the matching files.
+
+### Match rules and mutators
 
 Kickoff ends on the first ball touch or after two simulated seconds. The
 match clock starts once play is active. A team wins immediately when it
 reaches `max_score`. An unlimited score leaves the match clock in control.
+
+Snowday uses a puck. Hoops and Dropshot launch the ball after the kickoff
+countdown. Dropshot sends tile damage and ball charge in every game packet.
+After a goal, only the floor of the scored-on team resets. When a tied match
+enters overtime, tile damage remains on both sides.
 
 `MatchConfiguration` supports world gravity, ball size and maximum speed,
 boost amount and strength, standard demolition modes, demo respawn time, and
@@ -45,7 +55,9 @@ boost amount and strength, standard demolition modes, demo respawn time, and
 
 The simulator does not apply `TimeWarp`, ball type, ball weight, ball
 bounciness, ball-only gravity, ball-contact demolitions, or goal-reset
-mutators. Multi-ball and series settings are not supported.
+mutators. Multi-ball and series settings are not supported. Core still
+generates ball predictions. They do not model the Snowday puck or live
+Dropshot tile damage.
 
 ### Bot commands
 
@@ -131,11 +143,13 @@ rocketsim-viewer
 ## Tests
 
 Run `cargo test --locked` for the tests that do not need collision meshes.
-If `collision_meshes/` contains the Soccar meshes, run all tests:
+To run the full suite, supply the `soccar/`, `hoops/`, and `dropshot/` meshes
+in `collision_meshes/`:
 
 ```sh
-cargo test --locked -- --include-ignored
+cargo test --locked -- --include-ignored --nocapture
 ```
 
-The TCP integration test starts the backend and sends packets from a test
-server. It does not need Core or the viewer.
+The TCP tests start the backend and send packets from a test server. They do
+not need Core or the viewer. Tests for Snowday, Hoops, and Dropshot print a
+skip message if their mesh folder is missing.

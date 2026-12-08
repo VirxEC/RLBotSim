@@ -1,11 +1,14 @@
+use std::sync::OnceLock;
+
 use rlbot_flat::{flat, glam::EulerRot};
 use rlbot_rocketsim::{
     CarConversionHistory,
     to_rlbot::{ToRlbotError, car_to_player_info, car_to_player_info_with_observation},
 };
 use rocketsim::{
-    Arena, ArenaEvent, CarControls, CarState, Mat3A, MutatorConfig, PhysState, Team, Vec3A,
-    consts::{TICK_TIME, ball, goal, quantize::POS_SCALE},
+    Arena, ArenaEvent, CarControls, CarState, GameMode, Mat3A, MutatorConfig, PhysState, Team,
+    TileDamageState, TileStates, Vec3A,
+    consts::{TICK_TIME, ball, dropshot, goal, quantize::POS_SCALE, snowday},
     rlbot::v5::CarObserver,
 };
 
@@ -47,13 +50,51 @@ fn ball_physics(state: PhysState) -> flat::Physics {
     }
 }
 
+/// Ball collision shape for `arena`.
+///
+/// Snowday uses a cylinder. All other modes use a sphere.
+fn ball_shape(arena: &Arena) -> flat::CollisionShape {
+    ball_shape_for(arena.game_mode(), arena.mutator_config().ball_radius)
+}
+
+fn ball_shape_for(game_mode: GameMode, radius: f32) -> flat::CollisionShape {
+    if game_mode == GameMode::Snowday {
+        flat::CollisionShape::CylinderShape(Box::new(flat::CylinderShape {
+            diameter: 2.0 * radius,
+            // RocketSim keeps the puck height fixed when the ball size changes.
+            height: snowday::PUCK_HEIGHT,
+        }))
+    } else {
+        flat::CollisionShape::SphereShape(Box::new(flat::SphereShape {
+            diameter: 2.0 * radius,
+        }))
+    }
+}
+
+/// Dropshot charge level for the RLBot protocol.
+///
+/// Returns `-1` outside Dropshot. In Dropshot it returns `0` for no charge,
+/// `1` for charged, and `2` for supercharged.
+fn ball_charge_level(arena: &Arena) -> i32 {
+    ball_charge_level_for(
+        arena.game_mode(),
+        arena.get_ball_state().ds_info.charge_level,
+    )
+}
+
+fn ball_charge_level_for(game_mode: GameMode, charge_level: u8) -> i32 {
+    if game_mode != GameMode::Dropshot {
+        return -1;
+    }
+    // RocketSim uses 1..=3 for the tile damage radius. RLBot uses 0..=2.
+    i32::from(charge_level).clamp(1, 3) - 1
+}
+
 pub fn ball_info(arena: &Arena) -> flat::BallInfo {
     flat::BallInfo {
         physics: ball_physics(arena.get_ball_state().phys),
-        shape: flat::CollisionShape::SphereShape(Box::new(flat::SphereShape {
-            diameter: 2.0 * arena.mutator_config().ball_radius,
-        })),
-        charge_level: -1,
+        shape: ball_shape(arena),
+        charge_level: ball_charge_level(arena),
         target_speed: 0.0,
     }
 }
@@ -94,7 +135,7 @@ pub fn boost_pad_state(arena: &Arena, index: usize) -> flat::BoostPadState {
     boost_pad_state_from(&state, is_big, mutators)
 }
 
-fn goal_info(team: Team) -> flat::GoalInfo {
+fn soccar_goal_info(team: Team) -> flat::GoalInfo {
     flat::GoalInfo {
         team_num: team as i32,
         location: goal::get_goal_face_center(team).into(),
@@ -110,7 +151,111 @@ fn goal_info(team: Team) -> flat::GoalInfo {
     }
 }
 
-pub fn soccar_field_info(arena: &Arena) -> flat::FieldInfo {
+/// Hoops ring center height in uu.
+const HOOPS_RING_CENTER_Z: f32 = 364.0;
+/// Hoops ring center distance from the field center in uu.
+const HOOPS_RING_CENTER_Y: f32 = 2969.0;
+/// Hoops ring radius in uu.
+const HOOPS_RING_RADIUS: f32 = 655.0;
+
+fn hoops_goal_info(team: Team) -> flat::GoalInfo {
+    // Verified Hoops values: <https://wiki.rlbot.org/v5/botmaking/hoops/>
+    // The ring is horizontal. GoalInfo cannot encode a ring. This box uses
+    // the ring diameter for width and height and points the opening upwards.
+    flat::GoalInfo {
+        team_num: team as i32,
+        location: Vec3A::new(
+            0.0,
+            HOOPS_RING_CENTER_Y * team.get_y_dir(),
+            HOOPS_RING_CENTER_Z,
+        )
+        .into(),
+        direction: Vec3A::Z.into(),
+        width: 2.0 * HOOPS_RING_RADIUS,
+        height: 2.0 * HOOPS_RING_RADIUS,
+    }
+}
+
+fn goal_infos(game_mode: GameMode) -> Vec<flat::GoalInfo> {
+    match game_mode {
+        GameMode::Soccar | GameMode::Heatseeker | GameMode::Snowday => {
+            Team::ALL.into_iter().map(soccar_goal_info).collect()
+        }
+        GameMode::Hoops => Team::ALL.into_iter().map(hoops_goal_info).collect(),
+        // Dropshot scores through the floor, not through goal openings.
+        GameMode::Dropshot | GameMode::TheVoid => Vec::new(),
+    }
+}
+
+/// One Dropshot tile in RLBot scan order (y, then x).
+#[derive(Clone, Copy)]
+struct TileEntry {
+    pos: Vec3A,
+    team: Team,
+
+    team_index: usize,
+}
+
+fn tile_layout() -> &'static [TileEntry] {
+    static LAYOUT: OnceLock<Vec<TileEntry>> = OnceLock::new();
+    LAYOUT.get_or_init(build_tile_layout)
+}
+
+fn build_tile_layout() -> Vec<TileEntry> {
+    let capacity = dropshot::TEAM_AMOUNT as usize * dropshot::NUM_TILES_PER_TEAM;
+    let mut tiles = Vec::with_capacity(capacity);
+    for team in Team::ALL {
+        let sign = team.get_y_dir();
+        let mut y = dropshot::TILE_OFFSET_Y;
+        let mut team_index = 0;
+        for row in 0..dropshot::NUM_TILE_ROWS {
+            let tiles_in_row = dropshot::TILES_IN_FIRST_ROW - row;
+            let row_width = dropshot::TILE_WIDTH_X * f32::from(tiles_in_row);
+            let start_x = -row_width / 2.0 + dropshot::TILE_WIDTH_X / 2.0;
+            for column in 0..tiles_in_row {
+                let x = start_x + dropshot::TILE_WIDTH_X * f32::from(column);
+                tiles.push(TileEntry {
+                    pos: Vec3A::new(x * sign, y * sign, 0.0),
+                    team,
+                    team_index,
+                });
+                team_index += 1;
+            }
+            y += dropshot::ROW_OFFSET_Y;
+        }
+    }
+    // The protocol requires scan order, not RocketSim team order.
+    tiles.sort_by(|a, b| {
+        a.pos
+            .y
+            .total_cmp(&b.pos.y)
+            .then_with(|| a.pos.x.total_cmp(&b.pos.x))
+    });
+    tiles
+}
+
+fn tile_damage_level(state: TileDamageState) -> flat::TileDamageLevel {
+    match state {
+        TileDamageState::Full => flat::TileDamageLevel::Start,
+        TileDamageState::Damaged => flat::TileDamageLevel::Damaged,
+        TileDamageState::Broken => flat::TileDamageLevel::Broken,
+    }
+}
+
+pub fn tile_damage_levels(arena: &Arena) -> Vec<flat::TileDamageLevel> {
+    if arena.game_mode() != GameMode::Dropshot {
+        return Vec::new();
+    }
+    tile_layout()
+        .iter()
+        .map(|tile| {
+            tile_damage_level(arena.get_tile_states().get_team_states(tile.team)[tile.team_index])
+        })
+        .collect()
+}
+
+pub fn field_info(arena: &Arena) -> flat::FieldInfo {
+    let game_mode = arena.game_mode();
     flat::FieldInfo {
         boost_pads: (0..arena.num_boost_pads())
             .map(|index| {
@@ -121,8 +266,18 @@ pub fn soccar_field_info(arena: &Arena) -> flat::FieldInfo {
                 }
             })
             .collect(),
-        goals: Team::ALL.into_iter().map(goal_info).collect(),
-        tiles: Vec::new(),
+        goals: goal_infos(game_mode),
+        tiles: if game_mode == GameMode::Dropshot {
+            tile_layout()
+                .iter()
+                .map(|tile| flat::Tile {
+                    location: tile.pos.into(),
+                    team: tile.team as u32,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -165,13 +320,66 @@ impl PlayerObserver {
 
 pub fn reset_kickoff(arena: &mut Arena, observers: &mut [PlayerObserver]) {
     arena.reset_to_random_kickoff(None);
-    let stock_radius = ball::get_radius(arena.game_mode());
-    let radius = arena.mutator_config().ball_radius;
-    if radius != stock_radius {
-        // RocketSim resets to the stock height. Keep its clearance above the floor.
-        arena.edit_ball_state(|state| state.pos.z += radius - stock_radius);
+    let mode = arena.game_mode();
+    let half_height = if mode == GameMode::Snowday {
+        snowday::PUCK_HEIGHT / 2.0
+    } else {
+        arena.mutator_config().ball_radius
+    };
+    let height = ball::REST_Z + (half_height - ball::get_radius(GameMode::Soccar));
+    let launch_tick = jump_ball_launch_tick(mode);
+    if height != ball::REST_Z || launch_tick.is_some() {
+        arena.edit_ball_state(|state| {
+            state.pos.z = height;
+            if let Some(tick) = launch_tick {
+                // Suppress the native launch until the match countdown ends.
+                state.tick_count_since_kickoff = u64::from(tick + 1);
+            }
+        });
     }
     observers.fill(PlayerObserver::default());
+}
+
+fn jump_ball_launch_tick(mode: GameMode) -> Option<u16> {
+    let delay = match mode {
+        GameMode::Hoops => ball::HOOPS_LAUNCH_DELAY,
+        GameMode::Dropshot => dropshot::BALL_LAUNCH_DELAY,
+        _ => return None,
+    };
+    Some((delay / TICK_TIME).ceil() as u16)
+}
+
+fn prepare_jump_ball(arena: &mut Arena, phase: flat::MatchPhase, clock: &MatchClock) {
+    if phase != flat::MatchPhase::Kickoff
+        || jump_ball_launch_tick(arena.game_mode()) != Some(clock.kickoff_ticks())
+    {
+        return;
+    }
+    let ball = arena.get_ball_state();
+    if ball.pos.truncate().length_squared() <= 1.0
+        && ball.vel.length_squared() <= 1.0
+        && ball.ang_vel.length_squared() <= 0.01
+    {
+        // The native launcher requires exact zeroes. Remove only center-floor drift.
+        arena.edit_ball_state(|state| {
+            state.pos.x = 0.0;
+            state.pos.y = 0.0;
+            state.vel = Vec3A::ZERO;
+            state.ang_vel = Vec3A::ZERO;
+            state.tick_count_since_kickoff = u64::from(clock.kickoff_ticks());
+        });
+    }
+}
+
+fn retained_dropshot_tiles(arena: &Arena, scored_on: Option<Team>) -> Option<TileStates> {
+    (arena.game_mode() == GameMode::Dropshot).then(|| {
+        let mut tiles = *arena.get_tile_states();
+        if let Some(team) = scored_on {
+            // Only repair the floor the ball fell through. A scoreless overtime keeps both sides.
+            tiles.states[team as usize].fill(TileDamageState::Full);
+        }
+        tiles
+    })
 }
 
 fn refresh_player(
@@ -238,6 +446,7 @@ impl GamePacketExt for flat::GamePacket {
         observers: &mut [PlayerObserver],
     ) -> Result<(), ToRlbotError> {
         let regulation_ended = clock.advance(self.match_info.match_phase);
+        prepare_jump_ball(arena, self.match_info.match_phase, clock);
         let ball_pos = arena.get_ball_state().pos;
         let events = arena.step_tick();
 
@@ -282,11 +491,13 @@ impl GamePacketExt for flat::GamePacket {
             self.match_info.match_phase = flat::MatchPhase::Active;
         }
 
-        let goal_scored = arena.is_ball_scored();
+        let scored_on = arena
+            .is_ball_scored()
+            .then(|| Team::from_team_y(arena.get_ball_state().pos.y));
+        let goal_scored = scored_on.is_some();
         let mut score_limit_reached = false;
-        if goal_scored {
-            let team = Team::from_team_y(arena.get_ball_state().pos.y).opposite();
-            let score = &mut self.teams[team as usize].score;
+        if let Some(team) = scored_on {
+            let score = &mut self.teams[team.opposite() as usize].score;
             *score += 1;
             score_limit_reached = match_config
                 .mutators
@@ -306,7 +517,11 @@ impl GamePacketExt for flat::GamePacket {
                 self.match_info.is_overtime = true;
                 clock.start_overtime();
             }
+            let tiles = retained_dropshot_tiles(arena, scored_on);
             reset_kickoff(arena, observers);
+            if let Some(tiles) = tiles {
+                arena.set_tile_states(tiles);
+            }
             clock.reset_kickoff();
             self.match_info.match_phase = if match_config.instant_start {
                 flat::MatchPhase::Kickoff
@@ -326,6 +541,13 @@ impl GamePacketExt for flat::GamePacket {
     ) -> Result<(), ToRlbotError> {
         self.match_info.world_gravity_z = arena.mutator_config().gravity.z;
         self.balls[0].physics = ball_physics(arena.get_ball_state().phys);
+        self.balls[0].charge_level = ball_charge_level(arena);
+        if arena.game_mode() == GameMode::Dropshot {
+            let tiles = arena.get_tile_states();
+            for (damage, entry) in self.tiles.iter_mut().zip(tile_layout()) {
+                *damage = tile_damage_level(tiles.get_team_states(entry.team)[entry.team_index]);
+            }
+        }
 
         for (index, pad) in self.boost_pads.iter_mut().enumerate() {
             *pad = boost_pad_state(arena, index);
