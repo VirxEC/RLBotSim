@@ -35,8 +35,9 @@ The workspace has one crate, `exe` (`rlbot_sim`). It uses Rust 2024.
 - The sim runs at 120 ticks per second. `TICKS_PER_SECOND` comes from
   `rocketsim::consts::TICK_RATE`. `DT` is `1 / 120`.
 - In realtime mode, step on the high-resolution timer.
-- In lockstep mode, step only after every player sends input.
-- In uncapped realtime mode, step as fast as possible. Do not add a sleep.
+- In lockstep and uncapped mode, wait for input from every custom bot before
+  each tick. Do not wait for viewer input.
+- Cap human matches at `1x`. In uncapped bot-only matches, do not add a sleep.
 - Playback speed sets the tick period. `Playback::speed()` returns `None` for
   uncapped mode.
 - The match clock advances only in `MatchPhase::Active`. It counts down in

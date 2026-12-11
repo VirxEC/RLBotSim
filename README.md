@@ -18,7 +18,8 @@ Usage: rlbot_sim [OPTIONS]
 
 Options:
       --headless                 Run without rendering the game
-      --lockstep                 Run as fast as inputs arrive
+      --viewer-addr <ADDR>       Connect to a viewer without starting it
+      --lockstep                 Wait for bot inputs before each tick
       --rlbot-port <RLBOT_PORT>  The port to connect to RLBot on [default: 23233]
   -m, --meshes <MESHES>          Load collision meshes from this directory instead of the embedded meshes
       --debug-mesh-init          Enable debug info when loading collision meshes
@@ -29,10 +30,10 @@ Options:
 `--rlbot-port` is the RLBotServer Core sim/game port. The backend connects to
 this port. Start Core on the same port before you start the backend.
 
-The backend supports Soccar, Snowday, Hoops, Dropshot, and Heatseeker with custom bots.
-It uses Octane when a bot does not specify a car. If a bot specifies an
-unknown car product ID, the backend logs the player ID and does not start
-that match.
+The backend supports Soccar, Snowday, Hoops, Dropshot, and Heatseeker with
+custom bots and up to one human. It uses Octane for the human and for bots
+that do not specify a car. If a bot specifies an unknown car product ID,
+the backend logs the player ID and does not start that match.
 
 The backend embeds the Soccar, Hoops, and Dropshot collision meshes. A
 Soccar, Snowday, and Heatseeker match uses the Soccar meshes. A Hoops match
@@ -90,14 +91,15 @@ pose, and controls. A change can reset transient contacts for rebuilt bodies.
 Rendered mode is the default. The backend uses `rocketsim_vis` 0.4.3 to attach
 to `rocketsim-viewer` at `127.0.0.1:39201`. If the viewer is missing or does
 not start, the backend continues without rendering. The match does not stop.
-`--headless` skips the viewer attach.
+`--headless` skips the viewer attach. Use `--viewer-addr` with a numeric address
+and port to connect to a viewer that you start separately.
 
 Bot render groups support lines, polylines, screen text, world text, and
 screen rectangles. Lines can follow a car or the ball. The viewer does not
 support `Rect3D`, text attached to a car or ball, or world offsets on relative
 anchors. Replacing or removing a render group affects only its sender's group.
 
-The viewer shows each bot's name above its car. Use **Car name tags** in the
+The viewer shows each player's name above their car. Use **Car name tags** in the
 viewer settings to turn the tags on or off.
 
 The viewer shows both team scores, the match clock, and the kickoff countdown.
@@ -112,6 +114,24 @@ bots at capped speeds. A `SloMo` match starts capped at its configured speed.
 Use **Pause / Resume** to stop or resume the simulation. The match clock and
 kickoff countdown stop while the match is paused.
 If the buttons are hidden, enable **Action buttons** in the viewer settings.
+
+#### Human players
+
+Add a car with `type = "human"` to the RLBot match configuration. Use a Core
+build that supports simulator startup without bots or scripts for a human-only
+match.
+
+The viewer starts in the human car's chase camera. Use your viewer keyboard
+or controller bindings to drive. If you change cameras, use **Follow my car**
+to return. Turn off the viewer's local **No inputs** setting if it is on.
+In a bot-only match, RLBotSim locks the viewer to spectate-only mode.
+
+Human matches run at `1x` or slower. **Max (uncapped)** is not available.
+`--lockstep` still waits for bot input. It does not wait for viewer input.
+If the viewer disconnects or you run with `--headless`, the human car has
+neutral controls and the match continues.
+
+#### Install the viewer
 
 The viewer needs a desktop display and OpenGL 3.3 support. The launcher uses
 the path in `ROCKETSIM_VIEWER` when the variable is set. Otherwise it looks

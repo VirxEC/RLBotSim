@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{net::SocketAddr, path::PathBuf};
 
 use clap::{
     Parser,
@@ -44,8 +44,11 @@ struct CliArgs {
     #[arg(long)]
     /// Run without rendering the game
     headless: bool,
+    #[arg(long, conflicts_with = "headless")]
+    /// Connect to a viewer at this address without starting it
+    viewer_addr: Option<SocketAddr>,
     #[arg(long)]
-    /// Run as fast as inputs arrive
+    /// Wait for bot inputs before each tick
     lockstep: bool,
     #[arg(long, value_parser = value_parser!(u16).range(1..), default_value_t = RLBOT_PORT)]
     /// The port to connect to RLBot on

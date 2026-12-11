@@ -14,17 +14,19 @@ const TOGGLE_PAUSE: &str = "rlbotsim.toggle_pause";
 pub struct Playback {
     speed: Option<f32>,
     resume_phase: Option<MatchPhase>,
+    human_present: bool,
 }
 
 impl Playback {
-    pub fn new(lockstep: bool) -> Self {
+    pub fn new(lockstep: bool, human_present: bool) -> Self {
         Self {
-            speed: (!lockstep).then_some(1.0),
+            speed: (!lockstep || human_present).then_some(1.0),
             resume_phase: None,
+            human_present,
         }
     }
 
-    pub fn actions() -> Vec<CustomActionDef> {
+    pub fn actions(self) -> Vec<CustomActionDef> {
         [
             (SLOWER, "Slower"),
             (FASTER, "Faster"),
@@ -33,6 +35,7 @@ impl Playback {
             (MAX_SPEED, "Max (uncapped)"),
         ]
         .into_iter()
+        .filter(|&(name, _)| name != MAX_SPEED || !self.human_present)
         .map(|(name, label)| CustomActionDef::new(name).with_button(label))
         .collect()
     }
@@ -43,7 +46,12 @@ impl Playback {
 
     pub fn set_game_speed(&mut self, speed: f32) {
         if speed.is_finite() && speed > 0.0 {
-            self.speed = Some(speed.clamp(MIN_SCRIPT_SPEED, MAX_SCRIPT_SPEED));
+            let max_speed = if self.human_present {
+                1.0
+            } else {
+                MAX_SCRIPT_SPEED
+            };
+            self.speed = Some(speed.clamp(MIN_SCRIPT_SPEED, max_speed));
         }
     }
 
@@ -65,10 +73,13 @@ impl Playback {
             }
             FASTER => {
                 let speed = self.speed.unwrap_or(f32::INFINITY);
-                self.speed = SPEEDS.into_iter().find(|&preset| preset > speed);
+                let faster = SPEEDS.into_iter().find(|&preset| preset > speed);
+                if !self.human_present || faster.is_some_and(|preset| preset <= 1.0) {
+                    self.speed = faster;
+                }
             }
             REAL_TIME => self.speed = Some(1.0),
-            MAX_SPEED => self.speed = None,
+            MAX_SPEED if !self.human_present => self.speed = None,
             TOGGLE_PAUSE => {
                 if let Some(previous) = self.resume_phase.take() {
                     *phase = previous;

@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     ops::ControlFlow,
     time::{Duration, Instant},
 };
@@ -8,7 +9,10 @@ use rlbot_rocketsim::to_rlbot::ArenaExt as _;
 use rocketsim::{
     Arena, ArenaConfig, CarBodyConfig, CarControls, GameMode, Team, consts::GRAVITY_Z,
 };
-use rocketsim_vis::{ArenaVisExt as _, proto::MAX_CAR_NAME_BYTES};
+use rocketsim_vis::{
+    ArenaVisExt as _,
+    proto::{CustomActionDef, MAX_CAR_NAME_BYTES, ViewerCamera},
+};
 use tokio::select;
 use tokio_hrtime::{MissedTickBehavior, interval, sleep};
 
@@ -29,20 +33,29 @@ use crate::{
     state_setting,
 };
 
+const FOLLOW_HUMAN: &str = "rlbotsim.follow_human";
+
+#[derive(Default)]
+struct PlayerSlots {
+    human: Option<u32>,
+    bots: u64,
+    received: u64,
+}
+
 pub struct GameState {
     connection: RLBotConnection,
     arena: Option<Arena>,
     car_observers: Vec<PlayerObserver>,
     match_config: Option<Box<flat::MatchConfiguration>>,
     headless: bool,
+    viewer_addr: Option<SocketAddr>,
     lockstep: bool,
     countdown_start: Option<u32>,
     clock: MatchClock,
     hud: Option<MatchHud>,
     render_groups: Option<RenderGroups>,
     playback: Playback,
-    /// One bit for each player who sent input since the last tick.
-    num_inputs: u64,
+    slots: PlayerSlots,
     state: flat::GamePacket,
     lockstep_speed: LockstepSpeedTracker,
 }
@@ -60,13 +73,14 @@ impl GameState {
             car_observers: Vec::new(),
             match_config: None,
             headless: args.headless,
+            viewer_addr: args.viewer_addr,
             lockstep: args.lockstep,
             countdown_start: None,
-            num_inputs: 0,
+            slots: PlayerSlots::default(),
             clock: MatchClock::default(),
             hud: None,
             render_groups: None,
-            playback: Playback::new(args.lockstep),
+            playback: Playback::new(args.lockstep, false),
             state: flat::GamePacket {
                 teams: vec![
                     flat::TeamInfo {
@@ -105,10 +119,23 @@ impl GameState {
             return;
         }
 
+        let viewer_input = arena.latest_vis_controls();
+        if let Some(index) = viewer_input
+            .and_then(|message| message.spectated_car)
+            .filter(|&index| (index as usize) < arena.num_cars())
+        {
+            self.state.match_info.last_spectated = index;
+        }
+
         if self.state.match_info.match_phase == flat::MatchPhase::Countdown {
             for idx in 0..arena.num_cars() {
                 arena.set_car_controls(idx, CarControls::DEFAULT);
             }
+        } else if let Some(human) = self.slots.human {
+            let controls = viewer_input
+                .filter(|message| message.car_index == human)
+                .map_or(CarControls::DEFAULT, |message| message.controls);
+            arena.set_car_controls(human as usize, controls);
         }
 
         if self.lockstep
@@ -117,7 +144,7 @@ impl GameState {
             println!("Current speed: {speed:.1}x");
         }
 
-        self.num_inputs = 0;
+        self.slots.received = 0;
         let restarted_kickoff = self
             .state
             .step(
@@ -196,7 +223,15 @@ impl GameState {
         if let Err(error) = arena.set_vis_car_names(viewer_car_names(&self.state.players)) {
             eprintln!("Cannot set the viewer car name tags: {error}");
         }
-        if let Err(error) = arena.set_vis_custom_actions(Playback::actions()) {
+        if let Err(error) = arena.set_vis_spectate_only(self.slots.human.is_none()) {
+            eprintln!("Cannot set the viewer input mode: {error}");
+        }
+        let mut actions = self.playback.actions();
+        if let Some(human) = self.slots.human {
+            follow_human(arena, human);
+            actions.push(CustomActionDef::new(FOLLOW_HUMAN).with_button("Follow my car"));
+        }
+        if let Err(error) = arena.set_vis_custom_actions(actions) {
             eprintln!("Cannot set the viewer action buttons: {error}");
         }
         self.hud = Some(MatchHud::new(renderer.clone()));
@@ -210,8 +245,14 @@ impl GameState {
         };
         let before = self.playback;
         for action in arena.take_vis_custom_actions() {
-            self.playback
-                .apply(&action, &mut self.state.match_info.match_phase);
+            if action == FOLLOW_HUMAN {
+                if let Some(human) = self.slots.human {
+                    follow_human(arena, human);
+                }
+            } else {
+                self.playback
+                    .apply(&action, &mut self.state.match_info.match_phase);
+            }
         }
         if self.playback != before {
             self.state.match_info.game_speed = self.playback.speed().unwrap_or(1.0);
@@ -226,8 +267,8 @@ impl GameState {
     pub async fn handle_interface_msg(&mut self, msg: flat::InterfaceMessage) -> ControlFlow<()> {
         match msg {
             flat::InterfaceMessage::MatchConfiguration(mut match_config) => {
-                let mut arena = match create_arena(&mut match_config) {
-                    Ok(arena) => arena,
+                let (mut arena, slots) = match create_arena(&mut match_config) {
+                    Ok(result) => result,
                     Err(error) => {
                         eprintln!("Cannot start the match: {error}");
                         return ControlFlow::Continue(());
@@ -244,10 +285,10 @@ impl GameState {
                     settings.map_or(flat::MatchLengthMutator::FiveMinutes, |m| m.match_length);
                 let game_speed = settings.map_or(1.0, |m| mutators::game_speed(m.game_speed));
 
-                self.num_inputs = 0;
+                self.slots = slots;
                 self.countdown_start = None;
                 self.clock = MatchClock::new(match_length);
-                self.playback = Playback::new(self.lockstep);
+                self.playback = Playback::new(self.lockstep, self.slots.human.is_some());
                 if game_speed != 1.0 {
                     self.playback.set_game_speed(game_speed);
                 }
@@ -273,10 +314,18 @@ impl GameState {
                 self.hud = None;
                 self.render_groups = None;
                 self.arena = None;
-                if !self.headless
-                    && let Err(error) = arena.try_set_vis_enabled(true)
-                {
-                    eprintln!("Cannot attach the RocketSim viewer: {error}");
+                if !self.headless {
+                    let result = if let Some(addr) = self.viewer_addr {
+                        arena.try_set_net_vis(Some(&addr.to_string()))
+                    } else {
+                        arena.try_set_vis_enabled(true)
+                    };
+                    if let Err(error) = result {
+                        eprintln!("Cannot attach the RocketSim viewer: {error}");
+                    }
+                }
+                if self.slots.human.is_some() && !arena.is_vis_enabled() {
+                    eprintln!("The human car has no viewer input. Its controls will stay neutral.");
                 }
 
                 self.state.boost_pads = (0..arena.num_boost_pads())
@@ -354,13 +403,15 @@ impl GameState {
                     return ControlFlow::Continue(());
                 };
 
+                let Some(bit) = 1_u64.checked_shl(input.player_index) else {
+                    return ControlFlow::Continue(());
+                };
                 let index = input.player_index as usize;
-                if index >= arena.num_cars() {
+                if index >= arena.num_cars() || self.slots.bots & bit == 0 {
                     return ControlFlow::Continue(());
                 }
                 arena.set_car_controls(index, car_controls(input.controller_state));
-
-                self.num_inputs |= 1 << input.player_index;
+                self.slots.received |= bit;
             }
             flat::InterfaceMessage::DisconnectSignal(_) => return ControlFlow::Break(()),
             flat::InterfaceMessage::StartCommand(_) => {
@@ -379,10 +430,10 @@ impl GameState {
                 self.update_countdown();
                 self.update_hud();
 
-                if self.waits_for_inputs() {
+                if self.waits_for_inputs() && self.slots.bots != 0 {
                     self.lockstep_speed.reset();
 
-                    // Send out the initial game state
+                    // Bots need the first game packet before they can send input.
                     self.step().await;
                 }
             }
@@ -395,6 +446,7 @@ impl GameState {
                 self.render_groups = None;
                 self.arena = None;
                 self.car_observers.clear();
+                self.slots = PlayerSlots::default();
                 self.playback.clear_pause();
                 self.state.match_info.match_phase = flat::MatchPhase::Ended;
             }
@@ -429,9 +481,9 @@ impl GameState {
         if !self.waits_for_inputs() {
             return true;
         }
-        self.num_inputs != 0
-            && self.num_inputs.count_ones() as usize == self.state.players.len()
-            && self.is_playing()
+        self.is_playing()
+            && (self.slots.bots != 0 || self.playback.speed().is_some())
+            && self.slots.received == self.slots.bots
     }
 
     pub async fn run(&mut self) {
@@ -480,6 +532,12 @@ impl GameState {
     }
 }
 
+fn follow_human(arena: &Arena, human: u32) {
+    if let Err(error) = arena.set_vis_camera(ViewerCamera::Follow(human)) {
+        eprintln!("Cannot set the human car camera: {error}");
+    }
+}
+
 fn viewer_car_names(players: &[flat::PlayerInfo]) -> Vec<(usize, String)> {
     players
         .iter()
@@ -493,7 +551,7 @@ fn viewer_car_names(players: &[flat::PlayerInfo]) -> Vec<(usize, String)> {
         .collect()
 }
 
-fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> {
+fn create_arena(config: &mut flat::MatchConfiguration) -> Result<(Arena, PlayerSlots), String> {
     let mode = match config.game_mode {
         flat::GameMode::Soccar => GameMode::Soccar,
         flat::GameMode::Snowday => GameMode::Snowday,
@@ -506,13 +564,12 @@ fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> 
         return Err("RLBotSim supports at most 64 players".into());
     }
 
+    let mut slots = PlayerSlots::default();
     let cars = config
         .player_configurations
         .iter_mut()
-        .map(|player| {
-            let flat::PlayerClass::CustomBot(bot) = &mut player.variety else {
-                return Err(format!("Player {} must be a custom bot", player.player_id));
-            };
+        .enumerate()
+        .map(|(index, player)| {
             let team = u8::try_from(player.team)
                 .ok()
                 .and_then(|team| Team::try_from(team).ok())
@@ -522,19 +579,37 @@ fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> 
                         player.team, player.player_id
                     )
                 })?;
-            let body = match &mut bot.loadout {
-                Some(loadout) => {
-                    let (product_id, body) =
-                        loadout::resolve_body(loadout.car_id).map_err(|error| {
-                            format!(
-                                "Cannot set the hitbox for player {}: {error}",
-                                player.player_id
-                            )
-                        })?;
-                    loadout.car_id = product_id;
-                    body
+            let body = match &mut player.variety {
+                flat::PlayerClass::CustomBot(bot) => {
+                    slots.bots |= 1 << index;
+                    match &mut bot.loadout {
+                        Some(loadout) => {
+                            let (product_id, body) = loadout::resolve_body(loadout.car_id)
+                                .map_err(|error| {
+                                    format!(
+                                        "Cannot set the hitbox for player {}: {error}",
+                                        player.player_id
+                                    )
+                                })?;
+                            loadout.car_id = product_id;
+                            body
+                        }
+                        None => CarBodyConfig::OCTANE,
+                    }
                 }
-                None => CarBodyConfig::OCTANE,
+                flat::PlayerClass::Human(_) if slots.human.is_none() => {
+                    slots.human = Some(index as u32);
+                    CarBodyConfig::OCTANE
+                }
+                flat::PlayerClass::Human(_) => {
+                    return Err("RLBotSim supports at most one human player".into());
+                }
+                flat::PlayerClass::PsyonixBot(_) => {
+                    return Err(format!(
+                        "Player {} must be a human or a custom bot",
+                        player.player_id
+                    ));
+                }
             };
             Ok((team, body))
         })
@@ -549,5 +624,5 @@ fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> 
     for (team, body) in cars {
         arena.add_car(team, body);
     }
-    Ok(arena)
+    Ok((arena, slots))
 }
