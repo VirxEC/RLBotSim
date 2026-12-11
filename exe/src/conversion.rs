@@ -8,7 +8,7 @@ use rlbot_rocketsim::{
 use rocketsim::{
     Arena, ArenaEvent, CarControls, CarState, GameMode, Mat3A, MutatorConfig, PhysState, Team,
     TileDamageState, TileStates, Vec3A,
-    consts::{TICK_TIME, ball, dropshot, goal, quantize::POS_SCALE, snowday},
+    consts::{TICK_TIME, ball, dropshot, goal, heatseeker, quantize::POS_SCALE, snowday},
     rlbot::v5::CarObserver,
 };
 
@@ -90,12 +90,31 @@ fn ball_charge_level_for(game_mode: GameMode, charge_level: u8) -> i32 {
     i32::from(charge_level).clamp(1, 3) - 1
 }
 
+/// Heatseeker target speed for the RLBot protocol.
+///
+/// Returns `0` outside Heatseeker. In Heatseeker it returns the current
+/// target homing speed, including the initial serve speed at kickoff.
+fn ball_target_speed(arena: &Arena) -> f32 {
+    ball_target_speed_for(
+        arena.game_mode(),
+        arena.get_ball_state().hs_info.cur_target_speed,
+    )
+}
+
+fn ball_target_speed_for(game_mode: GameMode, target_speed: f32) -> f32 {
+    if game_mode == GameMode::Heatseeker {
+        target_speed
+    } else {
+        0.0
+    }
+}
+
 pub fn ball_info(arena: &Arena) -> flat::BallInfo {
     flat::BallInfo {
         physics: ball_physics(arena.get_ball_state().phys),
         shape: ball_shape(arena),
         charge_level: ball_charge_level(arena),
-        target_speed: 0.0,
+        target_speed: ball_target_speed(arena),
     }
 }
 
@@ -318,15 +337,37 @@ impl PlayerObserver {
     }
 }
 
+/// Reset a kickoff with a random Heatseeker serve side.
+///
+/// After a goal, `step` calls the internal variant with the conceding team so
+/// that team serves from its own side.
 pub fn reset_kickoff(arena: &mut Arena, observers: &mut [PlayerObserver]) {
+    reset_kickoff_for(arena, observers, None);
+}
+
+fn reset_kickoff_for(arena: &mut Arena, observers: &mut [PlayerObserver], scored_on: Option<Team>) {
     arena.reset_to_random_kickoff(None);
     let mode = arena.game_mode();
+    if mode == GameMode::Heatseeker
+        && let Some(team) = scored_on
+    {
+        let (pos, vel) = heatseeker_serve_state(team);
+        arena.edit_ball_state(|state| {
+            state.pos = pos;
+            state.vel = vel;
+            state.ang_vel = Vec3A::ZERO;
+        });
+    }
     let half_height = if mode == GameMode::Snowday {
         snowday::PUCK_HEIGHT / 2.0
     } else {
         arena.mutator_config().ball_radius
     };
-    let height = ball::REST_Z + (half_height - ball::get_radius(GameMode::Soccar));
+    let height = if mode == GameMode::Heatseeker {
+        heatseeker::BALL_START_POS.z + half_height - ball::get_radius(mode)
+    } else {
+        ball::REST_Z + (half_height - ball::get_radius(GameMode::Soccar))
+    };
     let launch_tick = jump_ball_launch_tick(mode);
     if height != ball::REST_Z || launch_tick.is_some() {
         arena.edit_ball_state(|state| {
@@ -336,6 +377,12 @@ pub fn reset_kickoff(arena: &mut Arena, observers: &mut [PlayerObserver]) {
                 state.tick_count_since_kickoff = u64::from(tick + 1);
             }
         });
+    }
+    if mode == GameMode::Heatseeker {
+        // RocketSim gives the serve ball an upward velocity. The RLBot
+        // countdown also steps the arena, so hold the ball at the serve pose
+        // until the kickoff phase starts.
+        arena.sleep_ball();
     }
     observers.fill(PlayerObserver::default());
 }
@@ -368,6 +415,50 @@ fn prepare_jump_ball(arena: &mut Arena, phase: flat::MatchPhase, clock: &MatchCl
             state.ang_vel = Vec3A::ZERO;
             state.tick_count_since_kickoff = u64::from(clock.kickoff_ticks());
         });
+    }
+}
+
+/// Serve pose and velocity for `serving_team`.
+///
+/// The base RocketSim serve is on the Blue side. Orange mirrors the pose
+/// through the arena center.
+fn heatseeker_serve_state(serving_team: Team) -> (Vec3A, Vec3A) {
+    let y_dir = serving_team.get_y_dir();
+    let scale = Vec3A::new(y_dir, -y_dir, 1.0);
+    (
+        heatseeker::BALL_START_POS * scale,
+        heatseeker::BALL_START_VEL * scale,
+    )
+}
+
+/// Serve velocity for a Heatseeker kickoff at `y`.
+///
+/// The serve y position selects the serving team.
+fn heatseeker_serve_velocity(y: f32) -> Vec3A {
+    heatseeker_serve_state(Team::from_team_y(y)).1
+}
+
+fn prepare_heatseeker_serve(arena: &mut Arena, phase: flat::MatchPhase, clock: &MatchClock) {
+    if arena.game_mode() != GameMode::Heatseeker {
+        return;
+    }
+
+    match phase {
+        flat::MatchPhase::Countdown => arena.sleep_ball(),
+        flat::MatchPhase::Kickoff if clock.kickoff_ticks() == 0 => {
+            let ball = arena.get_ball_state();
+            // Do not overwrite a ball that a car already redirected.
+            if ball.hs_info.y_target_dir != 0 {
+                return;
+            }
+            let velocity = heatseeker_serve_velocity(ball.pos.y);
+            arena.edit_ball_state(|state| {
+                state.vel = velocity;
+                state.ang_vel = Vec3A::ZERO;
+            });
+            arena.wake_ball();
+        }
+        _ => {}
     }
 }
 
@@ -427,7 +518,7 @@ pub trait GamePacketExt {
         match_config: &flat::MatchConfiguration,
         clock: &mut MatchClock,
         observers: &mut [PlayerObserver],
-    ) -> Result<(), ToRlbotError>;
+    ) -> Result<bool, ToRlbotError>;
 
     fn refresh(
         &mut self,
@@ -444,9 +535,10 @@ impl GamePacketExt for flat::GamePacket {
         match_config: &flat::MatchConfiguration,
         clock: &mut MatchClock,
         observers: &mut [PlayerObserver],
-    ) -> Result<(), ToRlbotError> {
+    ) -> Result<bool, ToRlbotError> {
         let regulation_ended = clock.advance(self.match_info.match_phase);
         prepare_jump_ball(arena, self.match_info.match_phase, clock);
+        prepare_heatseeker_serve(arena, self.match_info.match_phase, clock);
         let ball_pos = arena.get_ball_state().pos;
         let events = arena.step_tick();
 
@@ -499,30 +591,37 @@ impl GamePacketExt for flat::GamePacket {
         if let Some(team) = scored_on {
             let score = &mut self.teams[team.opposite() as usize].score;
             *score += 1;
-            score_limit_reached = match_config
-                .mutators
-                .as_deref()
-                .and_then(|settings| mutators::max_score(settings.max_score))
-                .is_some_and(|limit| *score >= limit);
+            score_limit_reached = mutators::max_score_for(
+                arena.game_mode(),
+                match_config
+                    .mutators
+                    .as_deref()
+                    .map(|settings| settings.max_score),
+            )
+            .is_some_and(|limit| *score >= limit);
         }
 
         // Include any goal on the last tick before deciding the regulation result.
         let match_ended = score_limit_reached
             || (self.match_info.is_overtime && goal_scored)
             || (regulation_ended && self.teams[0].score != self.teams[1].score);
+        let restarted_kickoff = !match_ended && (regulation_ended || goal_scored);
         if match_ended {
             self.match_info.match_phase = flat::MatchPhase::Ended;
-        } else if regulation_ended || goal_scored {
+        } else if restarted_kickoff {
             if regulation_ended {
                 self.match_info.is_overtime = true;
                 clock.start_overtime();
             }
             let tiles = retained_dropshot_tiles(arena, scored_on);
-            reset_kickoff(arena, observers);
+            reset_kickoff_for(arena, observers, scored_on);
             if let Some(tiles) = tiles {
                 arena.set_tile_states(tiles);
             }
             clock.reset_kickoff();
+            for player in &mut self.players {
+                player.latest_touch = None;
+            }
             self.match_info.match_phase = if match_config.instant_start {
                 flat::MatchPhase::Kickoff
             } else {
@@ -530,7 +629,8 @@ impl GamePacketExt for flat::GamePacket {
             };
         }
         self.match_info.game_time_remaining = clock.seconds();
-        self.refresh(arena, match_config, observers)
+        self.refresh(arena, match_config, observers)?;
+        Ok(restarted_kickoff)
     }
 
     fn refresh(
@@ -542,6 +642,7 @@ impl GamePacketExt for flat::GamePacket {
         self.match_info.world_gravity_z = arena.mutator_config().gravity.z;
         self.balls[0].physics = ball_physics(arena.get_ball_state().phys);
         self.balls[0].charge_level = ball_charge_level(arena);
+        self.balls[0].target_speed = ball_target_speed(arena);
         if arena.game_mode() == GameMode::Dropshot {
             let tiles = arena.get_tile_states();
             for (damage, entry) in self.tiles.iter_mut().zip(tile_layout()) {
@@ -564,5 +665,36 @@ impl GamePacketExt for flat::GamePacket {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heatseeker_target_speed_is_exported() {
+        assert_eq!(ball_target_speed_for(GameMode::Heatseeker, 2900.0), 2900.0);
+        assert_eq!(ball_target_speed_for(GameMode::Soccar, 2900.0), 0.0);
+        assert_eq!(ball_target_speed_for(GameMode::Snowday, 42.0), 0.0);
+    }
+
+    #[test]
+    fn heatseeker_serve_state_matches_native_mirror() {
+        let (blue_pos, blue_vel) = heatseeker_serve_state(Team::Blue);
+        assert_eq!(blue_pos, Vec3A::new(1000.0, -2220.0, 92.75));
+        assert_eq!(blue_vel, Vec3A::new(0.0, -65.0, 650.0));
+
+        let (orange_pos, orange_vel) = heatseeker_serve_state(Team::Orange);
+        assert_eq!(orange_pos, Vec3A::new(-1000.0, 2220.0, 92.75));
+        assert_eq!(orange_vel, Vec3A::new(0.0, 65.0, 650.0));
+    }
+
+    #[test]
+    fn heatseeker_serve_velocity_follows_the_stored_serve_side() {
+        for team in Team::ALL {
+            let (pos, vel) = heatseeker_serve_state(team);
+            assert_eq!(heatseeker_serve_velocity(pos.y), vel);
+        }
     }
 }

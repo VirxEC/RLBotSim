@@ -8,7 +8,6 @@ use clap::{
     },
     value_parser,
 };
-use rocketsim::init;
 
 use crate::game::GameState;
 
@@ -19,6 +18,7 @@ mod hud;
 mod loadout;
 mod lockstep_speed;
 mod match_clock;
+mod meshes;
 mod mutators;
 mod playback;
 mod rendering;
@@ -50,9 +50,9 @@ struct CliArgs {
     #[arg(long, value_parser = value_parser!(u16).range(1..), default_value_t = RLBOT_PORT)]
     /// The port to connect to RLBot on
     rlbot_port: u16,
-    #[arg(short, long, default_value = "./collision_meshes")]
-    /// Path to the collision meshes
-    meshes: PathBuf,
+    #[arg(short, long)]
+    /// Load collision meshes from this directory instead of the embedded meshes
+    meshes: Option<PathBuf>,
     #[arg(long)]
     /// Enable debug info when loading collision meshes
     debug_mesh_init: bool,
@@ -61,7 +61,13 @@ struct CliArgs {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = CliArgs::parse();
-    init(&args.meshes, !args.debug_mesh_init).expect("Failed to find collision meshes");
+    let silent = !args.debug_mesh_init;
+    match &args.meshes {
+        Some(folder) => {
+            rocketsim::init(folder, silent).expect("Failed to load collision meshes");
+        }
+        None => meshes::init(silent).expect("Failed to load embedded collision meshes"),
+    }
 
     GameState::new(args).await.run().await;
 }

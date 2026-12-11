@@ -10,9 +10,9 @@ license.workspace = true
 [dependencies]
 clap = { version = "4.5.27", features = ["color", "derive"] }
 rlbot_flat = "0.7.1"
-rlbot-rocketsim = "0.4.1"
-rocketsim = "0.4.1"
-rocketsim_vis = "0.4.1"
+rlbot-rocketsim = "0.4.3"
+rocketsim = "0.4.3"
+rocketsim_vis = "0.4.3"
 thiserror = "2.0.3"
 tokio = { version = "1.36.0", features = ["io-util", "macros", "net", "rt"] }
 tokio-hrtime = "0.1.10"

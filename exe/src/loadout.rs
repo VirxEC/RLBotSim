@@ -5,7 +5,7 @@
 //! maps the product ID to a RocketSim hitbox family. A `car_id` of zero means
 //! Octane (product ID [`OCTANE_PRODUCT_ID`]).
 //!
-//! RocketSim 0.4.1 has no public setter for a car body. [`apply`] therefore
+//! RocketSim 0.4.3 has no public setter for a car body. [`apply`] therefore
 //! rebuilds the cars from the target index to the end of the roster. The
 //! rebuild keeps the car count and the car order, so player and input indices
 //! do not move. It restores every car state and keeps the arena and the viewer

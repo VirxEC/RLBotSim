@@ -5,17 +5,16 @@
 - Format with `cargo +nightly fmt`. Do not use `cargo fmt`.
 - Check all targets with `cargo check --all-targets`.
 - Lint with `cargo clippy --all-targets`. The workspace warns on all Clippy lints.
-- Test with `cargo test --locked`.
-- Run the ignored TCP test only when `collision_meshes/` exists:
-  `cargo test --locked -- --include-ignored`
+- Test with `cargo test --locked`. The suite includes the TCP tests.
 - Run a real match with `cargo r -r`. Add `--headless` to disable the viewer and
   `--lockstep` to run as fast as the bots allow.
 
 Use release builds for timing-sensitive runs. The dev profile uses `opt-level = 1`.
 
-The backend and the ignored integration test need `collision_meshes/`. This
-directory is ignored by Git. The ignored TCP test starts the backend itself. It
-does not need Core or the viewer.
+The backend embeds the meshes in `collision_meshes/`. A default run does not
+need the folder. The TCP tests use the embedded meshes by default and need
+neither Core nor the viewer. Set `RLBOTSIM_TEST_MESHES` to start the test
+backend with `--meshes` and another directory.
 
 ## Layout
 
@@ -27,6 +26,7 @@ The workspace has one crate, `exe` (`rlbot_sim`). It uses Rust 2024.
 - `conversion.rs` - RocketSim to and from `rlbot_flat` conversions.
 - `playback.rs` - viewer speed and pause state.
 - `hud.rs` - viewer HUD rendering.
+- `meshes.rs` - embedded RocketSim collision meshes.
 - `match_clock.rs` - regulation clock, overtime, and unlimited matches.
 - `lockstep_speed.rs` - lockstep speed reports.
 
@@ -74,6 +74,8 @@ runtime without the I/O driver. `tokio-hrtime` needs it on Unix.
 - Keep Clippy clean with `cargo clippy --all-targets`.
 - Put simulation-to-protocol conversions in `conversion.rs`. Do not duplicate
   quaternion or rotator conversions.
+- Keep the embedded mesh list in `meshes.rs` in sync with `collision_meshes/`.
+  The backend reads the embedded meshes when the user does not pass `--meshes`.
 - Keep playback state in `playback.rs` and HUD state in `hud.rs`. `game.rs`
   coordinates viewer attach and actions.
 - Use `--locked` for tests. Update `Cargo.lock` when dependencies change.
@@ -81,9 +83,9 @@ runtime without the I/O driver. `tokio-hrtime` needs it on Unix.
 ## Dependencies
 
 - `rlbot_flat 0.7.1` - RLBot protocol types.
-- `rocketsim 0.4.1` - physics.
-- `rlbot-rocketsim 0.4.1` - RLBot conversion helpers.
-- `rocketsim_vis 0.4.1` - viewer client.
+- `rocketsim 0.4.3` - physics.
+- `rlbot-rocketsim 0.4.3` - RLBot conversion helpers.
+- `rocketsim_vis 0.4.3` - viewer client.
 - `tokio 1.x` with `io-util`, `macros`, `net`, and `rt`.
 - `tokio-hrtime 0.1.10` - high-resolution timers.
 

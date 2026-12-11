@@ -1,4 +1,9 @@
 /target
-/collision_meshes
 *.svg
 *.data*
+
+# Ship the collision meshes. Ignore other files in this folder.
+/collision_meshes/*
+!/collision_meshes/*/
+/collision_meshes/*/*
+!/collision_meshes/*/*.cmf

@@ -1,7 +1,7 @@
 use std::{
     future::Future,
     net::Ipv6Addr,
-    path::Path,
+    path::PathBuf,
     process::{Child, Command},
     time::Duration,
 };
@@ -531,7 +531,6 @@ async fn check_double_jump(stream: &mut TcpStream) {
 }
 
 #[tokio::test]
-#[ignore = "requires Soccar collision meshes"]
 async fn soccar_lockstep_over_tcp() {
     run_mode_match("Soccar", play_match).await;
 }
@@ -541,28 +540,21 @@ async fn soccar_lockstep_over_tcp() {
 const HOOPS_GOAL_SCALE_Y: f32 = 0.9;
 const HOOPS_GOAL_OFFSET_Y: f32 = 2770.0;
 
-fn collision_meshes_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../collision_meshes")
-}
-
-fn has_collision_meshes(folder: &str) -> bool {
-    std::fs::read_dir(collision_meshes_dir().join(folder)).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "cmf"))
-    })
+/// Returns the explicit mesh directory from `RLBOTSIM_TEST_MESHES`.
+/// Tests use the embedded meshes when the variable is unset.
+fn mesh_override() -> Option<PathBuf> {
+    std::env::var_os("RLBOTSIM_TEST_MESHES").map(PathBuf::from)
 }
 
 fn spawn_backend(port: u16) -> Backend {
-    Backend(
-        Command::new(env!("CARGO_BIN_EXE_rlbot_sim"))
-            .args(["--headless", "--lockstep", "--rlbot-port"])
-            .arg(port.to_string())
-            .arg("--meshes")
-            .arg(collision_meshes_dir())
-            .spawn()
-            .unwrap(),
-    )
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rlbot_sim"));
+    command
+        .args(["--headless", "--lockstep", "--rlbot-port"])
+        .arg(port.to_string());
+    if let Some(meshes) = mesh_override() {
+        command.arg("--meshes").arg(meshes);
+    }
+    Backend(command.spawn().unwrap())
 }
 
 async fn run_mode_match<F, Fut>(label: &str, exchange: F)
@@ -852,31 +844,16 @@ async fn play_dropshot(mut stream: TcpStream) {
 }
 
 #[tokio::test]
-#[ignore = "requires Soccar collision meshes"]
 async fn snowday_lockstep_over_tcp() {
-    if !has_collision_meshes("soccar") {
-        eprintln!("Skipping Snowday test: collision_meshes/soccar/*.cmf is missing");
-        return;
-    }
     run_mode_match("Snowday", play_snowday).await;
 }
 
 #[tokio::test]
-#[ignore = "requires Hoops collision meshes"]
 async fn hoops_lockstep_over_tcp() {
-    if !has_collision_meshes("hoops") {
-        eprintln!("Skipping Hoops test: collision_meshes/hoops/*.cmf is missing");
-        return;
-    }
     run_mode_match("Hoops", play_hoops).await;
 }
 
 #[tokio::test]
-#[ignore = "requires Dropshot collision meshes"]
 async fn dropshot_lockstep_over_tcp() {
-    if !has_collision_meshes("dropshot") {
-        eprintln!("Skipping Dropshot test: collision_meshes/dropshot/*.cmf is missing");
-        return;
-    }
     run_mode_match("Dropshot", play_dropshot).await;
 }

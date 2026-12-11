@@ -50,12 +50,17 @@ const BOOST_RECHARGE_DELAY: f32 = 2.0;
 const BOOST_RECHARGE_SLOW: f32 = 0.0666 * 100.0;
 const BOOST_RECHARGE_FAST: f32 = 0.1666 * 100.0;
 
+/// The Heatseeker game mode default. RLBot sends no score option for
+/// `Unlimited`, so the game uses this mode default.
+const HEATSEEKER_MAX_SCORE: u32 = 7;
+
 /// Build a `MutatorConfig` for `mode` from RLBot mutator settings.
 ///
 /// The result starts from `MutatorConfig::new(mode)`, so mode defaults stay
-/// in place: Snowday puck mass and radius, Dropshot ball radius and boost
-/// recharge, and the per-mode spawn boost amount. This function sets only
-/// the fields that have a direct RocketSim equivalent.
+/// in place: Snowday puck mass and radius, Heatseeker infinite boost,
+/// Dropshot ball radius and boost recharge, and the per-mode spawn boost
+/// amount. This function sets only the fields that have a direct RocketSim
+/// equivalent.
 #[must_use]
 pub fn for_mode(mode: GameMode, settings: &flat::MutatorSettings) -> MutatorConfig {
     let mut config = MutatorConfig::new(mode);
@@ -128,6 +133,30 @@ pub fn gravity_z(setting: GravityMutator) -> f32 {
     }
 }
 
+/// Return the score limit for a game mode when the mutator setting is
+/// `Unlimited` or absent.
+///
+/// Heatseeker is first to seven goals. All other supported modes have no
+/// mode default.
+const fn default_max_score(game_mode: GameMode) -> Option<u32> {
+    match game_mode {
+        GameMode::Heatseeker => Some(HEATSEEKER_MAX_SCORE),
+        _ => None,
+    }
+}
+
+/// Return the score limit for `game_mode` and the optional mutator setting.
+///
+/// `None` and `MaxScoreMutator::Unlimited` use the mode default. RLBot maps
+/// `Unlimited` to no game option, so Heatseeker keeps its seven-goal default.
+#[must_use]
+pub const fn max_score_for(game_mode: GameMode, setting: Option<MaxScoreMutator>) -> Option<u32> {
+    match setting {
+        Some(MaxScoreMutator::Unlimited) | None => default_max_score(game_mode),
+        Some(setting) => max_score(setting),
+    }
+}
+
 pub const fn max_score(setting: MaxScoreMutator) -> Option<u32> {
     Some(match setting {
         MaxScoreMutator::Unlimited => return None,
@@ -197,5 +226,36 @@ fn apply_boost_amount(config: &mut MutatorConfig, setting: BoostAmountMutator) {
             config.boost_pads_enabled = false;
             config.recharge_boost_enabled = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heatseeker_unlimited_uses_mode_default() {
+        assert_eq!(max_score_for(GameMode::Heatseeker, None), Some(7));
+        assert_eq!(
+            max_score_for(GameMode::Heatseeker, Some(MaxScoreMutator::Unlimited)),
+            Some(7)
+        );
+        assert_eq!(
+            max_score_for(GameMode::Heatseeker, Some(MaxScoreMutator::FiveGoals)),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn other_modes_have_no_default_score_limit() {
+        assert_eq!(max_score_for(GameMode::Soccar, None), None);
+        assert_eq!(
+            max_score_for(GameMode::Soccar, Some(MaxScoreMutator::Unlimited)),
+            None
+        );
+        assert_eq!(
+            max_score_for(GameMode::Dropshot, Some(MaxScoreMutator::SevenGoals)),
+            Some(7)
+        );
     }
 }

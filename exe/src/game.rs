@@ -118,7 +118,8 @@ impl GameState {
         }
 
         self.num_inputs = 0;
-        self.state
+        let restarted_kickoff = self
+            .state
             .step(
                 arena,
                 match_config,
@@ -126,6 +127,9 @@ impl GameState {
                 &mut self.car_observers,
             )
             .expect("Failed to convert simulated players");
+        if restarted_kickoff {
+            self.countdown_start = None;
+        }
         self.update_countdown();
         self.update_hud();
         self.send_game_state().await;
@@ -493,6 +497,7 @@ fn create_arena(config: &mut flat::MatchConfiguration) -> Result<Arena, String> 
     let mode = match config.game_mode {
         flat::GameMode::Soccar => GameMode::Soccar,
         flat::GameMode::Snowday => GameMode::Snowday,
+        flat::GameMode::Heatseeker => GameMode::Heatseeker,
         flat::GameMode::Hoops => GameMode::Hoops,
         flat::GameMode::Dropshot => GameMode::Dropshot,
         other => return Err(format!("Unsupported game mode: {other:?}")),

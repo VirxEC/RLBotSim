@@ -361,9 +361,9 @@ dependencies = [
 
 [[package]]
 name = "rlbot-rocketsim"
-version = "0.4.1"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f51b56e1136292857880bcb71601a401086eda68cc6cb119f1a90895afa558ae"
+checksum = "82bce3b7cab11111de5b1d1fb58401c5283cab89805bc1250a3d3b0139f82d22"
 dependencies = [
  "glam",
  "rlbot",
@@ -398,9 +398,9 @@ dependencies = [
 
 [[package]]
 name = "rocketsim"
-version = "0.4.1"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "61b18aabc11d9cf00e4619d416b7f4d12d6c14fa8423de44fb6a45a206c13244"
+checksum = "15d334d5d70c7d804a78d9191372237c8fa74a570ee73c463cdd8521c23fc9ff"
 dependencies = [
  "arrayvec",
  "byteorder",
@@ -414,9 +414,9 @@ dependencies = [
 
 [[package]]
 name = "rocketsim_vis"
-version = "0.4.1"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9faf63ff3db58f86a486086e58e31d59022e4e5a63a0fe11f06c5b62f20fe506"
+checksum = "0b0eedba823cbbca83e72c37c7c9127580c7ac41fa0b73ac0cc90b730cb80164"
 dependencies = [
  "glam",
  "postcard",
