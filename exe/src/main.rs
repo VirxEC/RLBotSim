@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, process::ExitCode};
 
 use clap::{
     Parser,
@@ -11,6 +11,7 @@ use clap::{
 
 use crate::game::GameState;
 
+mod compatibility;
 mod connection;
 mod conversion;
 mod game;
@@ -18,11 +19,14 @@ mod hud;
 mod loadout;
 mod lockstep_speed;
 mod match_clock;
+mod match_rejection;
 mod meshes;
 mod mutators;
 mod playback;
 mod rendering;
+mod stall_diagnostics;
 mod state_setting;
+mod viewer_diagnostics;
 
 /// The default port that we can use to talk to RLBot
 const RLBOT_PORT: u16 = 23233;
@@ -50,6 +54,9 @@ struct CliArgs {
     #[arg(long)]
     /// Wait for bot inputs before each tick
     lockstep: bool,
+    #[arg(long)]
+    /// Use this RNG seed for each match
+    seed: Option<u64>,
     #[arg(long, value_parser = value_parser!(u16).range(1..), default_value_t = RLBOT_PORT)]
     /// The port to connect to RLBot on
     rlbot_port: u16,
@@ -62,15 +69,35 @@ struct CliArgs {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> ExitCode {
     let args = CliArgs::parse();
     let silent = !args.debug_mesh_init;
-    match &args.meshes {
-        Some(folder) => {
-            rocketsim::init(folder, silent).expect("Failed to load collision meshes");
-        }
-        None => meshes::init(silent).expect("Failed to load embedded collision meshes"),
+    let mesh_result = match &args.meshes {
+        Some(folder) => rocketsim::init(folder, silent),
+        None => meshes::init(silent),
+    };
+    if let Err(error) = mesh_result {
+        eprintln!("Cannot load collision meshes: {error}");
+        return ExitCode::FAILURE;
     }
 
-    GameState::new(args).await.run().await;
+    let mut game = match GameState::new(args).await {
+        Ok(game) => game,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match game.run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            if error.is_normal_shutdown() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
 }
